@@ -5,37 +5,70 @@ export function setup(ctx) {
     } catch (_) {}
   }
 
-  const STORAGE_KEY = "spindle_preset_sets_v1";
-  const AUTO_MODE_KEY = "spindle_preset_auto_v1";
-  let lastAutoAppliedChar = "";
-  let isApplying = false;
+  const STORAGE_KEY = "spindle_impersonation_modes_v1";
+  const ACTIVE_MODE_KEY = "spindle_impersonation_active_v1";
+  const AUTO_CHARS_KEY = "spindle_impersonation_chars_v1";
 
-  function loadSets() {
+  let isApplying = false;
+  let lastAutoChar = "";
+
+  const DEFAULT_MODES = {
+    off: {
+      label: "사칭 X (일반)",
+      preset: "",
+      chatModel: "",
+      summaryModel: ""
+    },
+    on: {
+      label: "사칭 O (유저사칭)",
+      preset: "",
+      chatModel: "",
+      summaryModel: ""
+    }
+  };
+
+  function loadModes() {
     try {
-      const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+      if (saved && saved.off && saved.on) return saved;
+    } catch (_) {}
+    return JSON.parse(JSON.stringify(DEFAULT_MODES));
+  }
+
+  function saveModes(modes) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(modes));
+    } catch (_) {}
+  }
+
+  function getActiveMode() {
+    try {
+      const v = localStorage.getItem(ACTIVE_MODE_KEY);
+      return v === "on" ? "on" : "off";
+    } catch (_) {
+      return "off";
+    }
+  }
+
+  function setActiveMode(mode) {
+    try {
+      localStorage.setItem(ACTIVE_MODE_KEY, mode);
+    } catch (_) {}
+    updateTopButtonUI();
+  }
+
+  function loadImpersonationChars() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(AUTO_CHARS_KEY) || "[]");
       return Array.isArray(raw) ? raw : [];
     } catch (_) {
       return [];
     }
   }
 
-  function saveSets(list) {
+  function saveImpersonationChars(list) {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
-    } catch (_) {}
-  }
-
-  function isAutoApplyEnabled() {
-    try {
-      return localStorage.getItem(AUTO_MODE_KEY) === "1";
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function setAutoApplyEnabled(val) {
-    try {
-      localStorage.setItem(AUTO_MODE_KEY, val ? "1" : "0");
+      localStorage.setItem(AUTO_CHARS_KEY, JSON.stringify(list));
     } catch (_) {}
   }
 
@@ -83,11 +116,11 @@ export function setup(ctx) {
       toast.id = "spindle-ps-toast";
       toast.style.cssText = `
         position: fixed; bottom: 84px; left: 50%; transform: translateX(-50%);
-        z-index: 2147483647; background: rgba(24, 24, 32, 0.94); color: #f3f4f6;
+        z-index: 2147483647; background: rgba(24, 24, 32, 0.95); color: #f3f4f6;
         border: 1px solid rgba(167, 139, 250, 0.45); border-radius: 999px;
         padding: 8px 16px; font-size: 12.5px; font-weight: 600;
         box-shadow: 0 8px 24px rgba(0,0,0,0.45); pointer-events: none;
-        transition: opacity 0.2s;
+        transition: opacity 0.2s; white-space: nowrap;
       `;
       document.documentElement.appendChild(toast);
     }
@@ -101,12 +134,10 @@ export function setup(ctx) {
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // 화면에서 특정 텍스트를 가진 옵션/버튼/항목 찾아 클릭
   async function clickOptionByKeyword(keyword, scope = document) {
     if (!keyword || !keyword.trim()) return false;
     const kw = keyword.trim().toLowerCase();
 
-    // 1) 네이티브 <select> 확인
     const selects = Array.from(scope.querySelectorAll("select"));
     for (const sel of selects) {
       const opt = Array.from(sel.options).find((o) => (o.text || "").toLowerCase().includes(kw));
@@ -117,7 +148,6 @@ export function setup(ctx) {
       }
     }
 
-    // 2) 커스텀 리스트/메뉴 아이템([role='option'], [role='menuitem'], button, li, div) 탐색
     const candidates = Array.from(
       scope.querySelectorAll("[role='option'], [role='menuitem'], li, button, div, span")
     ).filter((el) => {
@@ -126,7 +156,7 @@ export function setup(ctx) {
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return false;
       const t = (el.textContent || "").trim().toLowerCase();
-      return t && t.includes(kw) && t.length <= kw.length + 35;
+      return t && t.includes(kw) && t.length <= kw.length + 40;
     });
 
     if (candidates.length > 0) {
@@ -137,7 +167,36 @@ export function setup(ctx) {
     return false;
   }
 
-  // 라벨(예: "프리셋", "모델", "요약") 옆 드롭다운 트리거를 찾아 열고 옵션 선택
+  // 라벨 옆 드롭다운의 현재 선택된 텍스트 읽기
+  function readDropdownValueNearLabel(labelKeywords) {
+    const allEls = Array.from(document.querySelectorAll("label, span, p, div, h3, h4")).filter((el) => {
+      if (el.closest("#spindle-ps-overlay")) return false;
+      if (el.children.length > 1) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      const txt = (el.textContent || "").trim().toLowerCase();
+      return labelKeywords.some((k) => txt === k || txt.startsWith(k));
+    });
+
+    for (const lbl of allEls) {
+      let box = lbl.parentElement;
+      for (let i = 0; i < 4 && box; i++) {
+        const trigger = box.querySelector("select, button[role='combobox'], [aria-haspopup='listbox'], button");
+        if (trigger && !trigger.closest("#spindle-ps-overlay")) {
+          if (trigger.tagName === "SELECT") {
+            const opt = trigger.options[trigger.selectedIndex];
+            if (opt && opt.text) return opt.text.trim();
+          } else {
+            const val = (trigger.innerText || trigger.textContent || "").trim();
+            if (val && val.length > 1 && val.length < 60) return val;
+          }
+        }
+        box = box.parentElement;
+      }
+    }
+    return "";
+  }
+
   async function selectDropdownNearLabel(labelKeywords, targetValue) {
     if (!targetValue || !targetValue.trim()) return true;
 
@@ -169,11 +228,9 @@ export function setup(ctx) {
       }
     }
 
-    // 라벨 매칭 실패 시 현재 열린 화면에서 직접 옵션 검색
     return await clickOptionByKeyword(targetValue, document);
   }
 
-  // 우측 설정 서랍(Drawer) 열기
   async function ensureSettingsDrawerOpen() {
     const drawerVisible = Boolean(
       Array.from(document.querySelectorAll("div, nav, aside")).find((el) => {
@@ -183,7 +240,6 @@ export function setup(ctx) {
     );
     if (drawerVisible) return null;
 
-    // 우측 상단 메뉴(햄버거/슬라이더) 버튼 클릭
     const topBtns = Array.from(document.querySelectorAll("button, [role='button']")).filter((btn) => {
       if (btn.closest("#spindle-ps-btn, #spindle-ps-overlay")) return false;
       const r = btn.getBoundingClientRect();
@@ -198,48 +254,82 @@ export function setup(ctx) {
     return null;
   }
 
-  async function applyPresetSet(setItem) {
-    if (!setItem || isApplying) return;
+  // 현재 루미버스에 적용된 프리셋/대화모델/요약모델을 자동으로 읽어오기
+  async function captureCurrentSettings() {
+    showToast("🔍 현재 프리셋·모델 상태 읽는 중...");
+    const openedBtn = await ensureSettingsDrawerOpen();
+    let preset = "";
+    let chatModel = "";
+    let summaryModel = "";
+
+    try {
+      await clickOptionByKeyword("프리셋", document);
+      await sleep(180);
+      preset = readDropdownValueNearLabel(["프리셋", "preset"]);
+
+      await clickOptionByKeyword("연결", document);
+      await sleep(180);
+      chatModel = readDropdownValueNearLabel(["모델", "model", "대화 모델"]);
+
+      await clickOptionByKeyword("요약", document);
+      await sleep(180);
+      summaryModel = readDropdownValueNearLabel(["요약 모델", "summary", "모델", "model"]);
+    } catch (_) {}
+
+    if (openedBtn) {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    }
+    return { preset, chatModel, summaryModel };
+  }
+
+  async function applyMode(modeKey, silent = false) {
+    const modes = loadModes();
+    const cfg = modes[modeKey];
+    if (!cfg || isApplying) return;
+
+    if (!cfg.preset && !cfg.chatModel && !cfg.summaryModel) {
+      showToast(`⚠️ [${cfg.label}] 설정이 비어있습니다. 먼저 세팅을 저장해 주세요.`);
+      openModal();
+      return;
+    }
+
     isApplying = true;
-    showToast(`⏳ [${setItem.name}] 세트 적용 중...`);
+    if (!silent) showToast(`🔄 [${cfg.label}] 모드로 전환 중...`);
 
     try {
       const openedBtn = await ensureSettingsDrawerOpen();
       const results = [];
 
-      // 1. 프리셋 전환
-      if (setItem.preset) {
+      if (cfg.preset) {
         await clickOptionByKeyword("프리셋", document);
         await sleep(180);
-        const ok1 = await selectDropdownNearLabel(["프리셋", "preset"], setItem.preset);
+        const ok1 = await selectDropdownNearLabel(["프리셋", "preset"], cfg.preset);
         results.push(`프리셋:${ok1 ? "O" : "X"}`);
-        await sleep(160);
+        await sleep(150);
       }
 
-      // 2. 대화 모델 전환
-      if (setItem.chatModel) {
+      if (cfg.chatModel) {
         await clickOptionByKeyword("연결", document);
         await sleep(180);
-        const ok2 = await selectDropdownNearLabel(["모델", "model", "대화 모델"], setItem.chatModel);
+        const ok2 = await selectDropdownNearLabel(["모델", "model", "대화 모델"], cfg.chatModel);
         results.push(`대화:${ok2 ? "O" : "X"}`);
-        await sleep(160);
+        await sleep(150);
       }
 
-      // 3. 요약 모델 전환 (Loom/요약 탭 또는 입력창)
-      if (setItem.summaryModel) {
+      if (cfg.summaryModel) {
         await clickOptionByKeyword("요약", document);
         await sleep(180);
-        const ok3 = await selectDropdownNearLabel(["요약 모델", "summary", "모델", "model"], setItem.summaryModel);
+        const ok3 = await selectDropdownNearLabel(["요약 모델", "summary", "모델", "model"], cfg.summaryModel);
         results.push(`요약:${ok3 ? "O" : "X"}`);
-        await sleep(160);
+        await sleep(150);
       }
 
-      // 열었던 서랍 닫기
       if (openedBtn) {
         document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
       }
 
-      showToast(`✅ [${setItem.name}] 적용 완료 (${results.join(" · ")})`);
+      setActiveMode(modeKey);
+      showToast(`✅ [${cfg.label}] 전환 완료 (${results.join(" · ")})`);
     } catch (_) {
       showToast("⚠️ 전환 중 일부 항목을 찾지 못했습니다.");
     } finally {
@@ -253,29 +343,35 @@ export function setup(ctx) {
     style.id = "spindle-ps-style";
     style.textContent = `
       #spindle-ps-btn {
-        background: transparent;
-        border: 1px solid transparent;
-        border-radius: 8px;
-        width: 32px;
-        height: 32px;
-        padding: 0;
+        border-radius: 999px;
+        height: 28px;
+        padding: 0 9px;
         margin-right: 4px;
         display: inline-flex;
         align-items: center;
-        justify-content: center;
-        vertical-align: middle;
+        gap: 4px;
+        font-size: 11px;
+        font-weight: 700;
         cursor: pointer;
         flex-shrink: 0;
+        transition: all 0.15s ease;
         touch-action: manipulation;
       }
-      #spindle-ps-btn:hover {
-        background: rgba(167, 139, 250, 0.16);
+      #spindle-ps-btn.mode-off {
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        color: #d1d5db;
+      }
+      #spindle-ps-btn.mode-on {
+        background: rgba(139, 92, 246, 0.25);
+        border: 1px solid #8b5cf6;
+        color: #ddd6fe;
       }
       #spindle-ps-overlay {
         position: fixed !important;
         inset: 0 !important;
         z-index: 2147483646 !important;
-        background: rgba(10, 10, 14, 0.78) !important;
+        background: rgba(10, 10, 14, 0.8) !important;
         backdrop-filter: blur(6px) !important;
         display: none;
         align-items: center;
@@ -285,8 +381,8 @@ export function setup(ctx) {
       }
       #spindle-ps-modal {
         width: 100%;
-        max-width: 370px;
-        max-height: 84vh;
+        max-width: 380px;
+        max-height: 86vh;
         background: #1b1a22;
         border: 1px solid rgba(255,255,255,0.12);
         border-radius: 18px;
@@ -299,75 +395,68 @@ export function setup(ctx) {
         font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
         box-shadow: 0 20px 50px rgba(0,0,0,0.7);
       }
-      .sps-row {
+      .sps-box {
+        background: #24222e;
+        border: 1px solid rgba(255,255,255,0.08);
+        border-radius: 13px;
+        padding: 12px;
         display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
+        flex-direction: column;
+        gap: 7px;
       }
       .sps-input {
         width: 100%;
         box-sizing: border-box;
-        background: #25232e;
+        background: #1a1822;
         border: 1px solid rgba(255,255,255,0.12);
-        border-radius: 10px;
-        padding: 8px 11px;
+        border-radius: 9px;
+        padding: 7px 10px;
         color: #ffffff;
-        font-size: 13px;
+        font-size: 12.5px;
         outline: none;
       }
-      .sps-input:focus {
-        border-color: #8b5cf6;
-      }
-      .sps-card {
-        background: #25232e;
-        border: 1px solid rgba(255,255,255,0.08);
-        border-radius: 12px;
-        padding: 11px 12px;
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-      }
-      .sps-btn-primary {
-        border: none;
-        border-radius: 10px;
-        background: #8b5cf6;
-        color: #fff;
-        font-weight: 700;
-        font-size: 13px;
-        padding: 9px 14px;
-        cursor: pointer;
-      }
-      .sps-btn-apply {
-        border: none;
+      .sps-input:focus { border-color: #8b5cf6; }
+      .sps-mini-btn {
+        border: 1px solid rgba(255,255,255,0.15);
+        background: rgba(255,255,255,0.06);
+        color: #e5e7eb;
         border-radius: 8px;
-        background: rgba(139, 92, 246, 0.25);
-        border: 1px solid #8b5cf6;
-        color: #ddd6fe;
-        font-weight: 700;
-        font-size: 12px;
-        padding: 5px 10px;
-        cursor: pointer;
-      }
-      .sps-btn-del {
-        border: none;
-        border-radius: 8px;
-        background: rgba(239, 68, 68, 0.16);
-        color: #fca5a5;
+        padding: 5px 9px;
         font-size: 11.5px;
-        padding: 5px 8px;
+        font-weight: 600;
         cursor: pointer;
+      }
+      .sps-apply-btn {
+        border: none;
+        background: #8b5cf6;
+        color: #ffffff;
+        border-radius: 8px;
+        padding: 6px 11px;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .sps-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        background: rgba(139, 92, 246, 0.2);
+        border: 1px solid rgba(139, 92, 246, 0.45);
+        color: #ddd6fe;
+        border-radius: 999px;
+        padding: 3px 9px;
+        font-size: 11.5px;
       }
     `;
     document.head.appendChild(style);
   }
 
-  function escapeHtml(str) {
-    return (str || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+  function updateTopButtonUI() {
+    const btn = document.getElementById("spindle-ps-btn");
+    if (!btn) return;
+    const mode = getActiveMode();
+    btn.className = mode === "on" ? "mode-on" : "mode-off";
+    btn.innerHTML = mode === "on" ? `🎭 사칭O` : `👤 사칭X`;
   }
 
   function ensureModal() {
@@ -376,26 +465,55 @@ export function setup(ctx) {
     overlay.id = "spindle-ps-overlay";
     overlay.innerHTML = `
       <div id="spindle-ps-modal">
-        <div class="sps-row">
-          <span style="font-size:16px; font-weight:700;">⚡ 캐릭터별 세트 일괄 전환</span>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span style="font-size:16px; font-weight:700;">🎭 사칭 O / X 원클릭 스왑</span>
           <button type="button" id="sps-close-btn" style="background:transparent; border:none; color:#9ca3af; font-size:20px; cursor:pointer;">✕</button>
         </div>
 
-        <div class="sps-row" style="background:#25232e; padding:9px 12px; border-radius:10px;">
-          <span style="font-size:12.5px; color:#d1d5db;">채팅방 입장 시 캐릭터 이름 일치하면 자동 적용</span>
-          <input type="checkbox" id="sps-auto-chk" style="width:17px; height:17px; accent-color:#8b5cf6; cursor:pointer;" />
+        <div style="font-size:12px; color:#9ca3af; line-height:1.45;">
+          상단 <b>[👤 사칭X / 🎭 사칭O]</b> 버튼을 <b>짧게 누르면 즉시 스왑</b>되고, <b>길게 누르면(또는 톱니바퀴)</b> 이 설정창이 열립니다.
         </div>
 
-        <div style="display:flex; flex-direction:column; gap:7px; background:#201e29; padding:12px; border-radius:12px; border:1px solid rgba(255,255,255,0.06);">
-          <div style="font-size:12px; font-weight:700; color:#c4b5fd;">새 세트 등록 (일부 글자만 입력해도 자동 매칭)</div>
-          <input class="sps-input" id="sps-in-name" placeholder="세트 / 캐릭터 이름 (예: 권재혁)" />
-          <input class="sps-input" id="sps-in-preset" placeholder="프리셋 이름 (예: 순애_고수위)" />
-          <input class="sps-input" id="sps-in-chat" placeholder="대화 모델 (예: gemini-4-argon)" />
-          <input class="sps-input" id="sps-in-sum" placeholder="요약 모델 (예: gemini-3.8-flash)" />
-          <button type="button" class="sps-btn-primary" id="sps-save-btn">+ 세트 저장하기</button>
+        <!-- 슬롯 1: 사칭 X -->
+        <div class="sps-box">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span style="font-weight:700; font-size:13.5px; color:#e5e7eb;">👤 사칭 X (일반 모드)</span>
+            <div style="display:flex; gap:5px;">
+              <button type="button" class="sps-mini-btn" id="sps-cap-off">현재 세팅 불러오기</button>
+              <button type="button" class="sps-apply-btn" id="sps-run-off">적용</button>
+            </div>
+          </div>
+          <input class="sps-input" id="sps-off-preset" placeholder="프리셋 (일부 글자만 적어도 됨)" />
+          <input class="sps-input" id="sps-off-chat" placeholder="대화 모델 (예: gemini-4-argon)" />
+          <input class="sps-input" id="sps-off-sum" placeholder="요약 모델 (예: gemini-3.8-flash)" />
         </div>
 
-        <div id="sps-list" style="display:flex; flex-direction:column; gap:8px;"></div>
+        <!-- 슬롯 2: 사칭 O -->
+        <div class="sps-box" style="border-color: rgba(139,92,246,0.35);">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span style="font-weight:700; font-size:13.5px; color:#c4b5fd;">🎭 사칭 O (유저사칭 모드)</span>
+            <div style="display:flex; gap:5px;">
+              <button type="button" class="sps-mini-btn" id="sps-cap-on">현재 세팅 불러오기</button>
+              <button type="button" class="sps-apply-btn" id="sps-run-on">적용</button>
+            </div>
+          </div>
+          <input class="sps-input" id="sps-on-preset" placeholder="프리셋 (일부 글자만 적어도 됨)" />
+          <input class="sps-input" id="sps-on-chat" placeholder="대화 모델 (예: gemini-4-carbon)" />
+          <input class="sps-input" id="sps-on-sum" placeholder="요약 모델 (예: gemini-3.8-flash)" />
+        </div>
+
+        <button type="button" class="sps-apply-btn" id="sps-save-all" style="width:100%; padding:10px; font-size:13px;">
+          💾 두 모드 설정 저장하기
+        </button>
+
+        <!-- 선택 기능: 유저사칭 캐릭터 태그 등록 시 자동 스왑 -->
+        <div class="sps-box">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span style="font-size:12.5px; font-weight:700; color:#d1d5db;">유저사칭 캐릭터 (방 입장 시 자동 전환)</span>
+            <button type="button" class="sps-mini-btn" id="sps-add-cur-char">+ 현재 방 캐릭터 추가</button>
+          </div>
+          <div id="sps-char-chips" style="display:flex; flex-wrap:wrap; gap:6px; margin-top:2px;"></div>
+        </div>
       </div>
     `;
     document.documentElement.appendChild(overlay);
@@ -407,107 +525,129 @@ export function setup(ctx) {
       overlay.style.display = "none";
     });
 
-    const autoChk = overlay.querySelector("#sps-auto-chk");
-    autoChk.checked = isAutoApplyEnabled();
-    autoChk.addEventListener("change", () => {
-      setAutoApplyEnabled(autoChk.checked);
-      showToast(autoChk.checked ? "🔄 캐릭터 자동 전환 켜짐" : "⏸️ 수동 클릭 전환 모드");
+    const syncInputsFromStorage = () => {
+      const m = loadModes();
+      overlay.querySelector("#sps-off-preset").value = m.off.preset || "";
+      overlay.querySelector("#sps-off-chat").value = m.off.chatModel || "";
+      overlay.querySelector("#sps-off-sum").value = m.off.summaryModel || "";
+      overlay.querySelector("#sps-on-preset").value = m.on.preset || "";
+      overlay.querySelector("#sps-on-chat").value = m.on.chatModel || "";
+      overlay.querySelector("#sps-on-sum").value = m.on.summaryModel || "";
+    };
+
+    const readInputsToStorage = () => {
+      const m = loadModes();
+      m.off.preset = overlay.querySelector("#sps-off-preset").value.trim();
+      m.off.chatModel = overlay.querySelector("#sps-off-chat").value.trim();
+      m.off.summaryModel = overlay.querySelector("#sps-off-sum").value.trim();
+      m.on.preset = overlay.querySelector("#sps-on-preset").value.trim();
+      m.on.chatModel = overlay.querySelector("#sps-on-chat").value.trim();
+      m.on.summaryModel = overlay.querySelector("#sps-on-sum").value.trim();
+      saveModes(m);
+    };
+
+    overlay.querySelector("#sps-cap-off").addEventListener("click", async () => {
+      const cur = await captureCurrentSettings();
+      if (cur.preset) overlay.querySelector("#sps-off-preset").value = cur.preset;
+      if (cur.chatModel) overlay.querySelector("#sps-off-chat").value = cur.chatModel;
+      if (cur.summaryModel) overlay.querySelector("#sps-off-sum").value = cur.summaryModel;
+      readInputsToStorage();
+      showToast("📥 현재 세팅을 [사칭 X]에 불러왔습니다.");
     });
 
-    overlay.querySelector("#sps-save-btn").addEventListener("click", () => {
-      const name = overlay.querySelector("#sps-in-name").value.trim();
-      const preset = overlay.querySelector("#sps-in-preset").value.trim();
-      const chatModel = overlay.querySelector("#sps-in-chat").value.trim();
-      const summaryModel = overlay.querySelector("#sps-in-sum").value.trim();
+    overlay.querySelector("#sps-cap-on").addEventListener("click", async () => {
+      const cur = await captureCurrentSettings();
+      if (cur.preset) overlay.querySelector("#sps-on-preset").value = cur.preset;
+      if (cur.chatModel) overlay.querySelector("#sps-on-chat").value = cur.chatModel;
+      if (cur.summaryModel) overlay.querySelector("#sps-on-sum").value = cur.summaryModel;
+      readInputsToStorage();
+      showToast("📥 현재 세팅을 [사칭 O]에 불러왔습니다.");
+    });
 
-      if (!name) {
-        showToast("세트(캐릭터) 이름을 입력해 주세요.");
+    overlay.querySelector("#sps-save-all").addEventListener("click", () => {
+      readInputsToStorage();
+      showToast("💾 저장되었습니다!");
+    });
+
+    overlay.querySelector("#sps-run-off").addEventListener("click", async () => {
+      readInputsToStorage();
+      overlay.style.display = "none";
+      await applyMode("off");
+    });
+
+    overlay.querySelector("#sps-run-on").addEventListener("click", async () => {
+      readInputsToStorage();
+      overlay.style.display = "none";
+      await applyMode("on");
+    });
+
+    const renderChips = () => {
+      const box = overlay.querySelector("#sps-char-chips");
+      const chars = loadImpersonationChars();
+      if (chars.length === 0) {
+        box.innerHTML = `<span style="font-size:11.5px; color:#6b7280;">등록된 캐릭터 없음 (없어도 상단 버튼으로 수동 스왑 가능)</span>`;
         return;
       }
-      const list = loadSets().filter((item) => item.name !== name);
-      list.push({ name, preset, chatModel, summaryModel });
-      saveSets(list);
-
-      overlay.querySelector("#sps-in-preset").value = "";
-      overlay.querySelector("#sps-in-chat").value = "";
-      overlay.querySelector("#sps-in-sum").value = "";
-      renderList();
-      showToast(`💾 [${name}] 세트가 저장되었습니다.`);
-    });
-  }
-
-  function renderList() {
-    const box = document.getElementById("sps-list");
-    if (!box) return;
-    const list = loadSets();
-    if (list.length === 0) {
-      box.innerHTML = `<div style="text-align:center; font-size:12px; color:#9ca3af; padding:12px 0;">저장된 세트가 없습니다. 위에서 캐릭터별 세트를 추가해 주세요.</div>`;
-      return;
-    }
-
-    box.innerHTML = "";
-    list.forEach((item, idx) => {
-      const card = document.createElement("div");
-      card.className = "sps-card";
-      card.innerHTML = `
-        <div class="sps-row">
-          <span style="font-weight:700; font-size:14px; color:#ffffff;">${escapeHtml(item.name)}</span>
-          <div style="display:flex; gap:6px;">
-            <button type="button" class="sps-btn-apply">한 번에 적용</button>
-            <button type="button" class="sps-btn-del">삭제</button>
-          </div>
-        </div>
-        <div style="font-size:11.5px; color:#9ca3af; line-height:1.45;">
-          • 프리셋: <b style="color:#e5e7eb;">${escapeHtml(item.preset || "변경 안 함")}</b><br/>
-          • 대화 모델: <b style="color:#e5e7eb;">${escapeHtml(item.chatModel || "변경 안 함")}</b><br/>
-          • 요약 모델: <b style="color:#e5e7eb;">${escapeHtml(item.summaryModel || "변경 안 함")}</b>
-        </div>
-      `;
-
-      card.querySelector(".sps-btn-apply").addEventListener("click", async () => {
-        document.getElementById("spindle-ps-overlay").style.display = "none";
-        await applyPresetSet(item);
+      box.innerHTML = "";
+      chars.forEach((c) => {
+        const chip = document.createElement("span");
+        chip.className = "sps-chip";
+        chip.innerHTML = `${c} <b style="cursor:pointer; margin-left:3px;">✕</b>`;
+        chip.querySelector("b").addEventListener("click", () => {
+          saveImpersonationChars(loadImpersonationChars().filter((x) => x !== c));
+          renderChips();
+        });
+        box.appendChild(chip);
       });
+    };
 
-      card.querySelector(".sps-btn-del").addEventListener("click", () => {
-        const next = loadSets();
-        next.splice(idx, 1);
-        saveSets(next);
-        renderList();
-      });
-
-      box.appendChild(card);
+    overlay.querySelector("#sps-add-cur-char").addEventListener("click", () => {
+      const cur = detectCharacterName();
+      if (!cur) {
+        showToast("현재 캐릭터 이름을 감지하지 못했습니다.");
+        return;
+      }
+      const list = loadImpersonationChars();
+      if (!list.includes(cur)) {
+        list.push(cur);
+        saveImpersonationChars(list);
+        renderChips();
+        showToast(`🎭 [${cur}] 유저사칭 캐릭터에 추가됨`);
+      }
     });
+
+    overlay._refresh = () => {
+      syncInputsFromStorage();
+      renderChips();
+    };
   }
 
   function openModal() {
     ensureModal();
-    const nameInput = document.getElementById("sps-in-name");
-    const currentChar = detectCharacterName();
-    if (nameInput && currentChar && !nameInput.value) {
-      nameInput.value = currentChar;
-    }
-    renderList();
-    document.getElementById("spindle-ps-overlay").style.display = "flex";
+    const overlay = document.getElementById("spindle-ps-overlay");
+    overlay._refresh?.();
+    overlay.style.display = "flex";
   }
 
-  function checkAutoSwitch() {
-    if (!isAutoApplyEnabled() || isApplying) return;
-    const currentChar = detectCharacterName();
-    if (!currentChar || currentChar === lastAutoAppliedChar) return;
+  function checkAutoCharacterMode() {
+    if (isApplying) return;
+    const chars = loadImpersonationChars();
+    if (chars.length === 0) return;
 
-    const matched = loadSets().find(
-      (s) => currentChar.includes(s.name) || s.name.includes(currentChar)
-    );
-    if (matched) {
-      lastAutoAppliedChar = currentChar;
-      void applyPresetSet(matched);
+    const cur = detectCharacterName();
+    if (!cur || cur === lastAutoChar) return;
+    lastAutoChar = cur;
+
+    const isImpersonationChar = chars.some((c) => cur.includes(c) || c.includes(cur));
+    const targetMode = isImpersonationChar ? "on" : "off";
+    if (getActiveMode() !== targetMode) {
+      void applyMode(targetMode);
     }
   }
 
   function injectHeaderButton() {
     injectStyles();
-    checkAutoSwitch();
+    checkAutoCharacterMode();
 
     if (document.getElementById("spindle-ps-btn")) return;
 
@@ -537,21 +677,41 @@ export function setup(ctx) {
     const btn = document.createElement("button");
     btn.id = "spindle-ps-btn";
     btn.type = "button";
-    btn.title = "프리셋·모델 세트 전환";
-    btn.style.color = window.getComputedStyle(firstSvg).color || "#9ca3af";
-    btn.innerHTML = `
-      <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24"
-           fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
-      </svg>
-    `;
+    btn.title = "짧게 클릭: 사칭 O/X 즉시 스왑 | 길게 누르기: 설정";
+
+    let pressTimer = null;
+    let longPressed = false;
+
+    btn.addEventListener("pointerdown", () => {
+      longPressed = false;
+      pressTimer = setTimeout(() => {
+        longPressed = true;
+        openModal();
+      }, 450);
+    });
+
+    btn.addEventListener("pointerup", () => {
+      clearTimeout(pressTimer);
+    });
+    btn.addEventListener("pointercancel", () => {
+      clearTimeout(pressTimer);
+    });
+
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      openModal();
+      if (longPressed) return;
+      const modes = loadModes();
+      if (!modes.off.preset && !modes.off.chatModel && !modes.on.preset && !modes.on.chatModel) {
+        openModal();
+        return;
+      }
+      const next = getActiveMode() === "on" ? "off" : "on";
+      void applyMode(next);
     });
 
     parent.insertBefore(btn, iconBox);
+    updateTopButtonUI();
   }
 
   let timer = null;
