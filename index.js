@@ -71,7 +71,7 @@ export function setup(ctx) {
     } catch (_) {}
   }
 
-  function showToast(msg, duration = 3200) {
+  function showToast(msg, duration = 3400) {
     let toast = document.getElementById("spindle-ps-toast");
     if (!toast) {
       toast = document.createElement("div");
@@ -80,9 +80,9 @@ export function setup(ctx) {
         position: fixed; bottom: 84px; left: 50%; transform: translateX(-50%);
         z-index: 2147483647; background: rgba(24, 24, 32, 0.96); color: #f3f4f6;
         border: 1px solid rgba(167, 139, 250, 0.5); border-radius: 999px;
-        padding: 8px 16px; font-size: 12.5px; font-weight: 600;
+        padding: 8px 16px; font-size: 12px; font-weight: 600;
         box-shadow: 0 8px 24px rgba(0,0,0,0.5); pointer-events: none;
-        transition: opacity 0.2s; white-space: nowrap;
+        transition: opacity 0.2s; max-width: 92vw; text-align: center;
       `;
       document.documentElement.appendChild(toast);
     }
@@ -283,17 +283,20 @@ export function setup(ctx) {
     return false;
   }
 
-  async function pickFromOpenedMenu(keyword, beforeNodes, triggerEl) {
-    const kw = norm(keyword);
-    if (!kw) return false;
+  // 새로 열린 드롭다운/바텀시트에서 프로필 이름 또는 모델명 일치 항목 클릭 (길이 제한 제거)
+  async function pickProfileFromOpenedSheet(keywords, beforeNodes, triggerEl) {
+    const kws = keywords.map(norm).filter(Boolean);
+    if (kws.length === 0) return false;
 
-    for (let attempt = 0; attempt < 10; attempt++) {
+    for (let attempt = 0; attempt < 12; attempt++) {
       // 1) 네이티브 <select> 확인
       const selects = Array.from(document.querySelectorAll("select")).filter(
         (s) => !s.closest("#spindle-ps-overlay")
       );
       for (const sel of selects) {
-        const opt = Array.from(sel.options).find((o) => norm(o.text).includes(kw));
+        const opt = Array.from(sel.options).find((o) =>
+          kws.some((kw) => norm(o.text).includes(kw))
+        );
         if (opt) {
           setReactSelectValue(sel, opt.value);
           await sleep(220);
@@ -301,22 +304,22 @@ export function setup(ctx) {
         }
       }
 
-      // 2) 새로 렌더링된 팝업/시트 내부 아이템 확인
-      const allElems = Array.from(document.querySelectorAll("*")).filter((el) => {
+      // 2) 새로 렌더링된 요소 중 가장 안쪽(텍스트 노드를 가진 leaf) 요소 탐색
+      const leafMatches = Array.from(document.querySelectorAll("*")).filter((el) => {
         if (el.closest("#spindle-ps-overlay")) return false;
         if (triggerEl && (el === triggerEl || triggerEl.contains(el))) return false;
+        if (beforeNodes.has(el)) return false;
+        if (el.children.length > 0) return false;
         const r = el.getBoundingClientRect();
-        if (r.width < 30 || r.height < 14) return false;
-        const txt = norm(el.innerText || el.textContent || "");
-        return txt.includes(kw) && txt.length <= kw.length + 70;
+        if (r.width <= 0 || r.height <= 0) return false;
+        const txt = norm(el.textContent || "");
+        return kws.some((kw) => txt.includes(kw));
       });
 
-      const newlyRendered = allElems.filter((el) => !beforeNodes.has(el));
-      const candidates = newlyRendered.length > 0 ? newlyRendered : allElems;
-
-      if (candidates.length > 0) {
-        candidates.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
-        const clickTarget = findClickableWrapper(candidates[0]);
+      if (leafMatches.length > 0) {
+        // 정확한 이름 매칭 우선
+        leafMatches.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
+        const clickTarget = findClickableWrapper(leafMatches[0]);
         triggerReactClick(clickTarget);
         await sleep(320);
         return true;
@@ -350,9 +353,9 @@ export function setup(ctx) {
 
   // 2) 요약 전용 연결 프로필 전환
   async function switchSummaryProfile(profileName, profileModel) {
-    if (!profileName || !profileName.trim()) return null;
+    if (!profileName || !profileName.trim()) return { ok: true, skipped: true };
     const tabOk = await clickSettingsTopTab("요약");
-    if (!tabOk) return false;
+    if (!tabOk) return { ok: false, reason: "요약탭미발견" };
 
     const kw = norm(profileName);
 
@@ -367,11 +370,11 @@ export function setup(ctx) {
       );
       if (dedicatedLeaf) {
         triggerReactClick(findClickableWrapper(dedicatedLeaf));
-        await sleep(340);
+        await sleep(350);
       }
     }
 
-    // 1순위: 숨겨진 <select> 확인
+    // 1순위: 혹시 <select>가 있으면 즉시 값 변경
     const selects = Array.from(document.querySelectorAll("select")).filter(
       (s) => !s.closest("#spindle-ps-overlay")
     );
@@ -380,66 +383,65 @@ export function setup(ctx) {
       if (opt) {
         setReactSelectValue(sel, opt.value);
         await sleep(250);
-        return true;
+        return { ok: true };
       }
     }
 
-    // 2순위: "연결 프로필" 라벨 아래의 카드형 버튼 찾기
+    // 2순위: "연결 프로필" 라벨 아래 카드 버튼 찾기
     const lbl = Array.from(document.querySelectorAll("*")).find(
       (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "연결 프로필"
     );
-    if (!lbl) return false;
+    if (!lbl) return { ok: false, reason: "라벨미발견" };
 
     lbl.scrollIntoView?.({ block: "center", inline: "nearest" });
     await sleep(140);
     const lblRect = lbl.getBoundingClientRect();
 
-    // 라벨 바로 아래에 있는 모든 요소 중 실제 클릭 가능한 버튼 래퍼 수집
-    const underElements = Array.from(document.querySelectorAll("*")).filter((el) => {
+    // 라벨 바로 아래에 있는 텍스트(예: "gemini 3.7 flash" 또는 "openrouter / ...")를 먼저 찾고 그 클릭 래퍼로 이동
+    const underLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
       if (el.closest("#spindle-ps-overlay")) return false;
-      if (el === lbl || el.contains(lbl)) return false;
+      if (el.children.length > 0) return false;
       const r = el.getBoundingClientRect();
       return (
-        r.width >= 150 &&
-        r.height >= 36 &&
-        r.height <= 95 &&
-        r.top >= lblRect.bottom - 2 &&
-        r.top <= lblRect.bottom + 95
+        r.width > 10 &&
+        r.height > 10 &&
+        r.top >= lblRect.bottom &&
+        r.top <= lblRect.bottom + 85 &&
+        (el.textContent || "").trim().length > 0
       );
     });
 
-    if (underElements.length === 0) return false;
-    underElements.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+    if (!underLeaf) return { ok: false, reason: "버튼미발견" };
 
-    const trigger = findClickableWrapper(underElements[0]);
-    if (!trigger) return false;
+    const trigger = findClickableWrapper(underLeaf);
+    if (!trigger) return { ok: false, reason: "래퍼미발견" };
 
-    // 이미 원하는 요약 모델이면 바로 성공 반환
+    // 이미 원하는 요약 모델이면 바로 성공 처리
     const curTxt = norm(trigger.innerText || trigger.textContent || "");
     if (curTxt.includes(kw)) {
-      return true;
+      return { ok: true };
     }
 
     const beforeNodes = new Set(document.querySelectorAll("*"));
     triggerReactClick(trigger);
-    await sleep(280);
+    await sleep(300);
 
-    // 메뉴가 열리지 않았을 때 포커스 + Enter / Space / ArrowDown 전송
+    // 팝업이 열리지 않았을 경우 포커스 후 키보드 열기
     if (document.querySelectorAll("*").length === beforeNodes.size) {
       trigger.focus?.();
       for (const key of ["Enter", " ", "ArrowDown"]) {
         trigger.dispatchEvent(new KeyboardEvent("keydown", { key, code: key === " " ? "Space" : key, bubbles: true }));
-        await sleep(140);
+        await sleep(150);
         if (document.querySelectorAll("*").length > beforeNodes.size) break;
       }
     }
 
-    const pickedByName = await pickFromOpenedMenu(profileName, beforeNodes, trigger);
-    if (pickedByName) return true;
-    if (profileModel) {
-      return await pickFromOpenedMenu(profileModel, beforeNodes, trigger);
+    if (document.querySelectorAll("*").length === beforeNodes.size) {
+      return { ok: false, reason: "메뉴안열림" };
     }
-    return false;
+
+    const picked = await pickProfileFromOpenedSheet([profileName, profileModel], beforeNodes, trigger);
+    return picked ? { ok: true } : { ok: false, reason: "항목미발견" };
   }
 
   async function applyMode(modeKey) {
@@ -486,8 +488,8 @@ export function setup(ctx) {
         if (cfg.summaryProfileId) {
           const sumTarget = profiles.find((p) => p.id === cfg.summaryProfileId);
           if (sumTarget) {
-            const okSum = await switchSummaryProfile(sumTarget.name, sumTarget.model);
-            status.push(`요약:${okSum ? sumTarget.name : "실패"}`);
+            const res = await switchSummaryProfile(sumTarget.name, sumTarget.model);
+            status.push(`요약:${res.ok ? sumTarget.name : `실패(${res.reason})`}`);
           }
         }
 
@@ -510,7 +512,7 @@ export function setup(ctx) {
       }
 
       setActiveMode(modeKey);
-      showToast(`✅ [${cfg.label}] ${status.join(" · ")}`, 3600);
+      showToast(`✅ [${cfg.label}] ${status.join(" · ")}`, 3800);
     } catch (err) {
       showToast(`❌ 전환 실패: ${err?.message || err}`);
     } finally {
