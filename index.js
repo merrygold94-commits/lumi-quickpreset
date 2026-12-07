@@ -110,6 +110,31 @@ export function setup(ctx) {
     return true;
   }
 
+  // 요소에서 위로 올라가며 실제 React 클릭/포인터 핸들러나 button/combobox 래퍼를 찾아 반환
+  function findClickableWrapper(el) {
+    if (!el) return null;
+    let cur = el;
+    while (cur && cur !== document.body) {
+      const pk = Object.keys(cur).find((k) => k.startsWith("__reactProps$"));
+      const hasHandler =
+        pk &&
+        (typeof cur[pk]?.onClick === "function" ||
+          typeof cur[pk]?.onPointerDown === "function" ||
+          typeof cur[pk]?.onMouseDown === "function");
+      if (
+        hasHandler ||
+        cur.tagName === "BUTTON" ||
+        cur.getAttribute("role") === "combobox" ||
+        cur.getAttribute("role") === "button" ||
+        cur.hasAttribute("aria-haspopup")
+      ) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return el;
+  }
+
   function triggerReactClick(el) {
     if (!el) return false;
     let cur = el;
@@ -144,8 +169,10 @@ export function setup(ctx) {
     }
 
     try {
-      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse", isPrimary: true }));
       el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
+      el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse", isPrimary: true }));
+      el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, button: 0 }));
       el.click();
     } catch (_) {}
 
@@ -248,6 +275,7 @@ export function setup(ctx) {
     if (!kw) return false;
 
     for (let attempt = 0; attempt < 9; attempt++) {
+      // 1) 네이티브 <select> 확인
       const selects = Array.from(document.querySelectorAll("select")).filter(
         (s) => !s.closest("#spindle-ps-overlay")
       );
@@ -260,13 +288,14 @@ export function setup(ctx) {
         }
       }
 
+      // 2) 새로 렌더링된 팝업 아이템 확인
       const allElems = Array.from(document.querySelectorAll("*")).filter((el) => {
         if (el.closest("#spindle-ps-overlay")) return false;
         if (triggerEl && (el === triggerEl || triggerEl.contains(el))) return false;
         const r = el.getBoundingClientRect();
         if (r.width < 30 || r.height < 14) return false;
         const txt = norm(el.innerText || el.textContent || "");
-        return txt.includes(kw) && txt.length <= kw.length + 45;
+        return txt.includes(kw) && txt.length <= kw.length + 60;
       });
 
       const newlyRendered = allElems.filter((el) => !beforeNodes.has(el));
@@ -274,17 +303,7 @@ export function setup(ctx) {
 
       if (candidates.length > 0) {
         candidates.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
-        const leaf = candidates[0];
-        let clickTarget = leaf;
-        let cur = leaf;
-        while (cur && cur !== document.body) {
-          const pk = Object.keys(cur).find((k) => k.startsWith("__reactProps$"));
-          if (pk && typeof cur[pk]?.onClick === "function") {
-            clickTarget = cur;
-            break;
-          }
-          cur = cur.parentElement;
-        }
+        const clickTarget = findClickableWrapper(candidates[0]);
         triggerReactClick(clickTarget);
         await sleep(300);
         return true;
@@ -295,6 +314,7 @@ export function setup(ctx) {
     return false;
   }
 
+  // 1) Loom 프리셋 전환
   async function switchLoomPreset(presetName) {
     if (!presetName || !presetName.trim()) return null;
     const tabOk = await clickSettingsTopTab("프리셋");
@@ -315,7 +335,8 @@ export function setup(ctx) {
     return false;
   }
 
-  async function switchSummaryProfile(profileName) {
+  // 2) 요약 전용 연결 프로필 전환 (두 줄짜리 커스텀 카드형 트리거 래퍼 정밀 오픈)
+  async function switchSummaryProfile(profileName, profileModel) {
     if (!profileName || !profileName.trim()) return null;
     const tabOk = await clickSettingsTopTab("요약");
     if (!tabOk) return false;
@@ -332,11 +353,12 @@ export function setup(ctx) {
         (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "전용 연결"
       );
       if (dedicatedLeaf) {
-        triggerReactClick(dedicatedLeaf.closest("button, [role='button']") || dedicatedLeaf);
+        triggerReactClick(findClickableWrapper(dedicatedLeaf));
         await sleep(320);
       }
     }
 
+    // 1순위: 혹시 숨겨진 <select>가 있으면 즉시 값 변경
     const selects = Array.from(document.querySelectorAll("select")).filter(
       (s) => !s.closest("#spindle-ps-overlay")
     );
@@ -349,6 +371,7 @@ export function setup(ctx) {
       }
     }
 
+    // 2순위: "연결 프로필" 라벨 바로 아래에 있는 두 줄짜리 카드 버튼 래퍼 탐색
     const lbl = Array.from(document.querySelectorAll("*")).find(
       (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "연결 프로필"
     );
@@ -358,23 +381,54 @@ export function setup(ctx) {
     await sleep(120);
     const lblRect = lbl.getBoundingClientRect();
 
-    const triggerCandidates = Array.from(
-      document.querySelectorAll("button, [role='combobox'], [role='button'], [aria-haspopup], div")
-    ).filter((el) => {
+    // 라벨 아래쪽(lblRect.bottom ~ +95px)에 있는 요소를 찾고, 실제 클릭 가능한 최상위 버튼 래퍼로 변환
+    const innerCandidates = Array.from(document.querySelectorAll("*")).filter((el) => {
       if (el.closest("#spindle-ps-overlay")) return false;
       if (el === lbl || el.contains(lbl)) return false;
       const r = el.getBoundingClientRect();
-      return r.width >= 150 && r.height >= 34 && r.height <= 95 && r.top >= lblRect.bottom - 4 && r.top <= lblRect.bottom + 95;
+      return (
+        r.width >= 150 &&
+        r.height >= 36 &&
+        r.height <= 95 &&
+        r.top >= lblRect.bottom - 2 &&
+        r.top <= lblRect.bottom + 90
+      );
     });
 
-    if (triggerCandidates.length === 0) return false;
-    triggerCandidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-    const trigger = triggerCandidates[0];
+    if (innerCandidates.length === 0) return false;
+    innerCandidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+
+    const trigger = findClickableWrapper(innerCandidates[0]);
+    if (!trigger) return false;
+
+    // 이미 원하는 요약 모델이 선택되어 있으면 바로 성공 처리
+    const curTxt = norm(trigger.innerText || trigger.textContent || "");
+    if (curTxt.includes(kw)) {
+      return true;
+    }
 
     const beforeNodes = new Set(document.querySelectorAll("*"));
     triggerReactClick(trigger);
-    await sleep(280);
-    return await pickFromOpenedMenu(profileName, beforeNodes, trigger);
+    await sleep(260);
+
+    // 팝업이 안 열렸으면 포커스 + Enter / Space 키 전송
+    if (document.querySelectorAll("*").length === beforeNodes.size) {
+      trigger.focus?.();
+      trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+      await sleep(160);
+      if (document.querySelectorAll("*").length === beforeNodes.size) {
+        trigger.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", keyCode: 32, bubbles: true }));
+        await sleep(160);
+      }
+    }
+
+    // 프로필 이름 또는 모델명으로 열린 드롭다운 항목 선택
+    const pickedByName = await pickFromOpenedMenu(profileName, beforeNodes, trigger);
+    if (pickedByName) return true;
+    if (profileModel) {
+      return await pickFromOpenedMenu(profileModel, beforeNodes, trigger);
+    }
+    return false;
   }
 
   async function applyMode(modeKey) {
@@ -421,7 +475,7 @@ export function setup(ctx) {
         if (cfg.summaryProfileId) {
           const sumTarget = profiles.find((p) => p.id === cfg.summaryProfileId);
           if (sumTarget) {
-            const okSum = await switchSummaryProfile(sumTarget.name);
+            const okSum = await switchSummaryProfile(sumTarget.name, sumTarget.model);
             status.push(`요약:${okSum ? sumTarget.name : "실패"}`);
           }
         }
@@ -573,7 +627,6 @@ export function setup(ctx) {
     document.head.appendChild(style);
   }
 
-  // 카톡 버튼과 완전히 동일한 단일 <svg> 구조 (유저 아이콘 + X/O 선형 표시)
   function updateTopButtonUI() {
     const btn = document.getElementById("spindle-ps-btn");
     if (!btn) return;
@@ -584,7 +637,6 @@ export function setup(ctx) {
     }
 
     if (isOn) {
-      // 사칭 O: 유저 라인 아이콘 + 우측 하단 작은 O 원형 표시
       btn.innerHTML = `
         <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24"
              fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -594,7 +646,6 @@ export function setup(ctx) {
         </svg>
       `;
     } else {
-      // 사칭 X: 유저 라인 아이콘 + 우측 하단 작은 X 표시
       btn.innerHTML = `
         <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24"
              fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -797,7 +848,6 @@ export function setup(ctx) {
 
     if (!getBottomTextarea()) return;
 
-    // 1순위: 카톡 버튼(#spindle-lumitalk-btn)이 이미 있다면 그 바로 왼쪽에 삽입
     const talkBtn = document.getElementById("spindle-lumitalk-btn");
     let anchorNode = null;
     let iconColor = "#9ca3af";
