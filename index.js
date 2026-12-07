@@ -5,9 +5,9 @@ export function setup(ctx) {
     } catch (_) {}
   }
 
-  const STORAGE_KEY = "spindle_impersonation_api_v2";
-  const ACTIVE_MODE_KEY = "spindle_impersonation_active_v2";
-  const AUTO_CHARS_KEY = "spindle_impersonation_chars_v2";
+  const STORAGE_KEY = "spindle_impersonation_full_v3";
+  const ACTIVE_MODE_KEY = "spindle_impersonation_active_v3";
+  const AUTO_CHARS_KEY = "spindle_impersonation_chars_v3";
 
   let isApplying = false;
   let lastAutoCharId = "";
@@ -16,14 +16,14 @@ export function setup(ctx) {
     off: {
       label: "사칭 X (일반)",
       profileId: "",
-      presetNote: "",
-      summaryNote: ""
+      presetName: "",
+      summaryProfileId: ""
     },
     on: {
       label: "사칭 O (유저사칭)",
       profileId: "",
-      presetNote: "",
-      summaryNote: ""
+      presetName: "",
+      summaryProfileId: ""
     }
   };
 
@@ -71,7 +71,7 @@ export function setup(ctx) {
     } catch (_) {}
   }
 
-  function showToast(msg, duration = 2600) {
+  function showToast(msg, duration = 2800) {
     let toast = document.getElementById("spindle-ps-toast");
     if (!toast) {
       toast = document.createElement("div");
@@ -94,6 +94,17 @@ export function setup(ctx) {
     }, duration);
   }
 
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function simulateClick(el) {
+    if (!el) return;
+    el.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    el.click();
+    el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+  }
+
   async function getActiveCharacterInfo() {
     try {
       const active = await ctx.state?.get("chat.active");
@@ -109,44 +120,216 @@ export function setup(ctx) {
     }
   }
 
+  // 우측 상단 톱니바퀴(설정 모달) 열기
+  async function ensureSettingsModalOpen() {
+    const isAlreadyOpen = () =>
+      Boolean(
+        Array.from(document.querySelectorAll("button, [role='tab'], div, span")).find((el) => {
+          const r = el.getBoundingClientRect();
+          const t = (el.textContent || "").trim();
+          return r.width > 0 && r.top >= 0 && r.top <= 90 && (t === "프리셋" || t === "Weaver" || t === "Council");
+        })
+      );
+
+    if (isAlreadyOpen()) return false;
+
+    const topButtons = Array.from(document.querySelectorAll("button, [role='button']")).filter((btn) => {
+      if (btn.closest("#spindle-ps-btn, #spindle-ps-overlay")) return false;
+      const r = btn.getBoundingClientRect();
+      return r.width > 0 && r.top >= 0 && r.top <= 64 && r.left >= window.innerWidth * 0.84;
+    });
+
+    if (topButtons.length > 0) {
+      simulateClick(topButtons[topButtons.length - 1]);
+      for (let i = 0; i < 8; i++) {
+        await sleep(120);
+        if (isAlreadyOpen()) return true;
+      }
+    }
+    return false;
+  }
+
+  // 상단 탭 바("프리셋", "요약" 등) 찾아서 클릭
+  async function clickSettingsTopTab(tabLabel) {
+    const tabs = Array.from(document.querySelectorAll("button, [role='tab'], div, span")).filter((el) => {
+      if (el.closest("#spindle-ps-overlay")) return false;
+      if (el.children.length > 2) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && r.top >= 0 && r.top <= 105;
+    });
+
+    const target = tabs.find((el) => (el.textContent || "").trim() === tabLabel);
+    if (target) {
+      const clickable = target.closest("button, [role='tab']") || target;
+      simulateClick(clickable);
+      await sleep(240);
+      return true;
+    }
+    return false;
+  }
+
+  // 열린 드롭다운 목록에서 키워드와 일치하는 항목 클릭
+  async function pickDropdownItem(keyword) {
+    if (!keyword) return false;
+    const kw = keyword.trim().toLowerCase();
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const items = Array.from(
+        document.querySelectorAll("[role='option'], [role='menuitem'], li, button, div")
+      ).filter((el) => {
+        if (el.closest("#spindle-ps-overlay")) return false;
+        if (el.children.length > 3) return false;
+        const r = el.getBoundingClientRect();
+        // 드롭다운 팝업은 보통 화면 상단 95px 아래쪽에 뜸
+        if (r.width <= 60 || r.height <= 16 || r.top < 95) return false;
+        const txt = (el.innerText || el.textContent || "").trim().toLowerCase();
+        return txt.includes(kw) && txt.length <= kw.length + 45;
+      });
+
+      if (items.length > 0) {
+        items.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
+        simulateClick(items[0]);
+        await sleep(220);
+        return true;
+      }
+      await sleep(120);
+    }
+    return false;
+  }
+
+  // 1) Loom 프리셋 전환 ("프리셋" 탭 -> Loom 바로 아래 프리셋 드롭다운 클릭 -> 프리셋 선택)
+  async function switchLoomPreset(presetName) {
+    if (!presetName || !presetName.trim()) return null;
+    const tabOk = await clickSettingsTopTab("프리셋");
+    if (!tabOk) return false;
+
+    // "Loom" 제목 아래에 있는 드롭다운 버튼 찾기 (예: "유저 사칭 (블록 23개)")
+    const candidates = Array.from(document.querySelectorAll("button, [role='combobox'], [aria-haspopup='listbox']")).filter((el) => {
+      if (el.closest("#spindle-ps-overlay")) return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 140 && r.height >= 28 && r.top >= 110 && r.top <= 260;
+    });
+
+    if (candidates.length === 0) return false;
+    candidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+    simulateClick(candidates[0]);
+    await sleep(240);
+
+    return await pickDropdownItem(presetName);
+  }
+
+  // 2) 요약 모델 전환 ("요약" 탭 -> "전용 연결" 펼치기 -> "연결 프로필" 드롭다운 클릭 -> 모델 프로필 선택)
+  async function switchSummaryProfile(profileName) {
+    if (!profileName || !profileName.trim()) return null;
+    const tabOk = await clickSettingsTopTab("요약");
+    if (!tabOk) return false;
+
+    // "전용 연결" 아코디언이 닫혀있으면 열기
+    const dedicatedHeader = Array.from(document.querySelectorAll("button, div, span")).find((el) => {
+      if (el.closest("#spindle-ps-overlay")) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && (el.textContent || "").trim() === "전용 연결";
+    });
+
+    // "연결 프로필" 라벨이 보이는지 확인하고, 안 보이면 "전용 연결" 클릭해서 펼침
+    const findConnProfileLabel = () =>
+      Array.from(document.querySelectorAll("label, div, span, p")).find((el) => {
+        if (el.closest("#spindle-ps-overlay")) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && (el.textContent || "").trim() === "연결 프로필";
+      });
+
+    let lbl = findConnProfileLabel();
+    if (!lbl && dedicatedHeader) {
+      simulateClick(dedicatedHeader.closest("button") || dedicatedHeader);
+      await sleep(240);
+      lbl = findConnProfileLabel();
+    }
+
+    if (!lbl) return false;
+
+    // "연결 프로필" 라벨 바로 아래에 있는 드롭다운 버튼 클릭
+    const lblRect = lbl.getBoundingClientRect();
+    const dropdownBtn = Array.from(
+      document.querySelectorAll("button, [role='combobox'], [aria-haspopup='listbox']")
+    ).find((btn) => {
+      if (btn.closest("#spindle-ps-overlay")) return false;
+      const r = btn.getBoundingClientRect();
+      return r.width >= 140 && r.height >= 30 && r.top >= lblRect.bottom - 4 && r.top <= lblRect.bottom + 80;
+    });
+
+    if (!dropdownBtn) return false;
+    simulateClick(dropdownBtn);
+    await sleep(240);
+
+    return await pickDropdownItem(profileName);
+  }
+
   async function applyMode(modeKey) {
     const modes = loadModes();
     const cfg = modes[modeKey];
     if (!cfg || isApplying) return;
 
-    if (!cfg.profileId) {
-      showToast(`⚠️ [${cfg.label}] 연결 프로필을 먼저 지정해 주세요.`);
+    if (!cfg.profileId && !cfg.presetName && !cfg.summaryProfileId) {
+      showToast(`⚠️ [${cfg.label}] 설정이 비어있습니다. 먼저 지정해 주세요.`);
       await openModal();
       return;
     }
 
     isApplying = true;
+    showToast(`⏳ [${cfg.label}] 전환 중...`, 2000);
+
     try {
       const profiles = (await ctx.connections?.list()) || [];
-      const target = profiles.find((p) => p.id === cfg.profileId);
+      const status = [];
 
-      if (!target) {
-        showToast("⚠️ 저장된 연결 프로필을 찾을 수 없습니다. 다시 선택해 주세요.");
-        isApplying = false;
-        await openModal();
-        return;
+      // 1. 대화 모델 전환 (공식 Spindle API)
+      if (cfg.profileId) {
+        const target = profiles.find((p) => p.id === cfg.profileId);
+        if (target) {
+          if (typeof ctx.connections?.setActiveAcknowledged === "function") {
+            await ctx.connections.setActiveAcknowledged(target.id);
+          } else {
+            await ctx.connections.setActive(target.id);
+          }
+          status.push(`대화:${target.name}`);
+        }
       }
 
-      // 공식 Spindle API로 대화 연결 프로필 즉시 전환
-      if (typeof ctx.connections?.setActiveAcknowledged === "function") {
-        await ctx.connections.setActiveAcknowledged(target.id);
-      } else {
-        await ctx.connections.setActive(target.id);
+      // 2. 프리셋 또는 요약 모델 전환이 설정된 경우 설정 모달 열어서 전환
+      const needModal = Boolean(cfg.presetName || cfg.summaryProfileId);
+      let openedByUs = false;
+
+      if (needModal) {
+        openedByUs = await ensureSettingsModalOpen();
+
+        if (cfg.presetName) {
+          const okPreset = await switchLoomPreset(cfg.presetName);
+          status.push(`프리셋:${okPreset ? cfg.presetName : "실패"}`);
+        }
+
+        if (cfg.summaryProfileId) {
+          const sumTarget = profiles.find((p) => p.id === cfg.summaryProfileId);
+          if (sumTarget) {
+            const okSum = await switchSummaryProfile(sumTarget.name);
+            status.push(`요약:${okSum ? sumTarget.name : "실패"}`);
+          }
+        }
+
+        // 우리가 열었던 설정창이면 우측 상단 X 버튼으로 닫기
+        if (openedByUs) {
+          const closeBtn = Array.from(document.querySelectorAll("button")).find((btn) => {
+            if (btn.closest("#spindle-ps-overlay")) return false;
+            const r = btn.getBoundingClientRect();
+            return r.width > 0 && r.top >= 85 && r.top <= 165 && r.left >= window.innerWidth * 0.82 && (btn.textContent || "").trim() === "✕";
+          });
+          if (closeBtn) simulateClick(closeBtn);
+          else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+        }
       }
 
       setActiveMode(modeKey);
-
-      const extras = [cfg.presetNote, cfg.summaryNote].filter(Boolean).join(" / ");
-      if (extras) {
-        showToast(`✅ [${cfg.label}] ${target.name} 전환됨 (참고: ${extras})`, 3400);
-      } else {
-        showToast(`✅ [${cfg.label}] ${target.name} 전환 완료`);
-      }
+      showToast(`✅ [${cfg.label}] ${status.join(" · ")}`, 3200);
     } catch (err) {
       showToast(`❌ 전환 실패: ${err?.message || err}`);
     } finally {
@@ -221,6 +404,11 @@ export function setup(ctx) {
         flex-direction: column;
         gap: 7px;
       }
+      .sps-lbl {
+        font-size: 11px;
+        color: #9ca3af;
+        margin-bottom: -3px;
+      }
       .sps-select, .sps-input {
         width: 100%;
         box-sizing: border-box;
@@ -283,40 +471,40 @@ export function setup(ctx) {
     overlay.innerHTML = `
       <div id="spindle-ps-modal">
         <div style="display:flex; justify-content:space-between; align-items:center;">
-          <span style="font-size:16px; font-weight:700;">🎭 사칭 O / X 모델 스왑</span>
+          <span style="font-size:16px; font-weight:700;">🎭 사칭 O / X 일괄 스왑</span>
           <button type="button" id="sps-close-btn" style="background:transparent; border:none; color:#9ca3af; font-size:20px; cursor:pointer;">✕</button>
         </div>
 
         <div style="font-size:12px; color:#9ca3af; line-height:1.45;">
-          상단 <b>[👤 사칭X / 🎭 사칭O]</b> 버튼을 <b>짧게 누르면 즉시 모델 프로필이 전환</b>되고, <b>길게 누르면</b> 이 설정창이 열립니다.
+          상단 <b>[👤 사칭X / 🎭 사칭O]</b> 버튼을 <b>짧게 터치하면 즉시 전환</b>되고, <b>길게 누르면</b> 이 설정창이 열립니다.
         </div>
 
         <!-- 슬롯 1: 사칭 X -->
         <div class="sps-box">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <span style="font-weight:700; font-size:13.5px; color:#e5e7eb;">👤 사칭 X (일반 모드)</span>
-            <div style="display:flex; gap:5px;">
-              <button type="button" class="sps-mini-btn" id="sps-cap-off">현재 모델 지정</button>
-              <button type="button" class="sps-apply-btn" id="sps-run-off">적용</button>
-            </div>
+            <button type="button" class="sps-apply-btn" id="sps-run-off">적용</button>
           </div>
+          <span class="sps-lbl">대화 모델 프로필</span>
           <select class="sps-select" id="sps-off-profile"></select>
-          <input class="sps-input" id="sps-off-preset" placeholder="함께 쓸 프리셋 메모 (예: 일반_순애)" />
-          <input class="sps-input" id="sps-off-sum" placeholder="함께 쓸 요약 모델 메모 (예: 3.8 flash)" />
+          <span class="sps-lbl">Loom 프리셋 이름 (일부 글자만 적어도 일치)</span>
+          <input class="sps-input" id="sps-off-preset" placeholder="예: 커스텀 프리셋" />
+          <span class="sps-lbl">요약 전용 연결 프로필</span>
+          <select class="sps-select" id="sps-off-sum"></select>
         </div>
 
         <!-- 슬롯 2: 사칭 O -->
         <div class="sps-box" style="border-color: rgba(139,92,246,0.35);">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <span style="font-weight:700; font-size:13.5px; color:#c4b5fd;">🎭 사칭 O (유저사칭 모드)</span>
-            <div style="display:flex; gap:5px;">
-              <button type="button" class="sps-mini-btn" id="sps-cap-on">현재 모델 지정</button>
-              <button type="button" class="sps-apply-btn" id="sps-run-on">적용</button>
-            </div>
+            <button type="button" class="sps-apply-btn" id="sps-run-on">적용</button>
           </div>
+          <span class="sps-lbl">대화 모델 프로필</span>
           <select class="sps-select" id="sps-on-profile"></select>
-          <input class="sps-input" id="sps-on-preset" placeholder="함께 쓸 프리셋 메모 (예: 사칭방지_OFF)" />
-          <input class="sps-input" id="sps-on-sum" placeholder="함께 쓸 요약 모델 메모 (예: 3.8 flash)" />
+          <span class="sps-lbl">Loom 프리셋 이름 (일부 글자만 적어도 일치)</span>
+          <input class="sps-input" id="sps-on-preset" placeholder="예: 유저 사칭" />
+          <span class="sps-lbl">요약 전용 연결 프로필</span>
+          <select class="sps-select" id="sps-on-sum"></select>
         </div>
 
         <button type="button" class="sps-apply-btn" id="sps-save-all" style="width:100%; padding:10px; font-size:13px;">
@@ -345,33 +533,13 @@ export function setup(ctx) {
     const readInputsToStorage = () => {
       const m = loadModes();
       m.off.profileId = overlay.querySelector("#sps-off-profile").value;
-      m.off.presetNote = overlay.querySelector("#sps-off-preset").value.trim();
-      m.off.summaryNote = overlay.querySelector("#sps-off-sum").value.trim();
+      m.off.presetName = overlay.querySelector("#sps-off-preset").value.trim();
+      m.off.summaryProfileId = overlay.querySelector("#sps-off-sum").value;
       m.on.profileId = overlay.querySelector("#sps-on-profile").value;
-      m.on.presetNote = overlay.querySelector("#sps-on-preset").value.trim();
-      m.on.summaryNote = overlay.querySelector("#sps-on-sum").value.trim();
+      m.on.presetName = overlay.querySelector("#sps-on-preset").value.trim();
+      m.on.summaryProfileId = overlay.querySelector("#sps-on-sum").value;
       saveModes(m);
     };
-
-    overlay.querySelector("#sps-cap-off").addEventListener("click", async () => {
-      const act = await ctx.connections?.getActive();
-      const id = act?.activeProfileId || act?.id || "";
-      if (id) {
-        overlay.querySelector("#sps-off-profile").value = id;
-        readInputsToStorage();
-        showToast("📥 현재 연결 모델을 [사칭 X]에 지정했습니다.");
-      }
-    });
-
-    overlay.querySelector("#sps-cap-on").addEventListener("click", async () => {
-      const act = await ctx.connections?.getActive();
-      const id = act?.activeProfileId || act?.id || "";
-      if (id) {
-        overlay.querySelector("#sps-on-profile").value = id;
-        readInputsToStorage();
-        showToast("📥 현재 연결 모델을 [사칭 O]에 지정했습니다.");
-      }
-    });
 
     overlay.querySelector("#sps-save-all").addEventListener("click", () => {
       readInputsToStorage();
@@ -429,8 +597,8 @@ export function setup(ctx) {
       const profiles = (await ctx.connections?.list()) || [];
       const m = loadModes();
 
-      const buildOptions = (selectedId) => {
-        let html = `<option value="">-- 연결 프로필 선택 --</option>`;
+      const buildOptions = (selectedId, emptyLabel) => {
+        let html = `<option value="">${emptyLabel}</option>`;
         profiles.forEach((p) => {
           const sel = p.id === selectedId ? "selected" : "";
           html += `<option value="${p.id}" ${sel}>${p.name} (${p.model})</option>`;
@@ -438,12 +606,13 @@ export function setup(ctx) {
         return html;
       };
 
-      overlay.querySelector("#sps-off-profile").innerHTML = buildOptions(m.off.profileId);
-      overlay.querySelector("#sps-on-profile").innerHTML = buildOptions(m.on.profileId);
-      overlay.querySelector("#sps-off-preset").value = m.off.presetNote || "";
-      overlay.querySelector("#sps-off-sum").value = m.off.summaryNote || "";
-      overlay.querySelector("#sps-on-preset").value = m.on.presetNote || "";
-      overlay.querySelector("#sps-on-sum").value = m.on.summaryNote || "";
+      overlay.querySelector("#sps-off-profile").innerHTML = buildOptions(m.off.profileId, "-- 대화 모델 선택 --");
+      overlay.querySelector("#sps-off-sum").innerHTML = buildOptions(m.off.summaryProfileId, "-- 요약 전용 연결 선택 --");
+      overlay.querySelector("#sps-on-profile").innerHTML = buildOptions(m.on.profileId, "-- 대화 모델 선택 --");
+      overlay.querySelector("#sps-on-sum").innerHTML = buildOptions(m.on.summaryProfileId, "-- 요약 전용 연결 선택 --");
+
+      overlay.querySelector("#sps-off-preset").value = m.off.presetName || "";
+      overlay.querySelector("#sps-on-preset").value = m.on.presetName || "";
       renderChips();
     };
   }
@@ -502,7 +671,7 @@ export function setup(ctx) {
     const btn = document.createElement("button");
     btn.id = "spindle-ps-btn";
     btn.type = "button";
-    btn.title = "짧게 터치: 사칭 O/X 모델 즉시 전환 | 길게 누르기: 설정";
+    btn.title = "짧게 터치: 사칭 O/X 즉시 전환 | 길게 누르기: 설정";
 
     let pressTimer = null;
     let longPressed = false;
@@ -522,7 +691,7 @@ export function setup(ctx) {
       e.stopPropagation();
       if (longPressed) return;
       const modes = loadModes();
-      if (!modes.off.profileId && !modes.on.profileId) {
+      if (!modes.off.profileId && !modes.on.profileId && !modes.off.presetName && !modes.on.presetName) {
         void openModal();
         return;
       }
@@ -543,22 +712,9 @@ export function setup(ctx) {
   injectHeaderButton();
   observer.observe(document.body, { childList: true, subtree: true });
 
-  // 외부에서 연결 프로필이 바뀌었을 때도 상단 버튼 상태 동기화
-  let unsubConn = null;
-  if (typeof ctx.connections?.subscribe === "function") {
-    unsubConn = ctx.connections.subscribe((act) => {
-      const id = act?.activeProfileId || act?.id;
-      if (!id) return;
-      const m = loadModes();
-      if (id === m.on.profileId && getActiveMode() !== "on") setActiveMode("on");
-      else if (id === m.off.profileId && getActiveMode() !== "off") setActiveMode("off");
-    });
-  }
-
   window.__spindlePresetSwitcherCleanup = () => {
     clearTimeout(timer);
     observer.disconnect();
-    if (typeof unsubConn === "function") unsubConn();
     document.getElementById("spindle-ps-btn")?.remove();
     document.getElementById("spindle-ps-overlay")?.remove();
     document.getElementById("spindle-ps-style")?.remove();
