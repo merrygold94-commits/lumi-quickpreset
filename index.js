@@ -98,7 +98,7 @@ export function setup(ctx) {
 
   function simulateClick(el) {
     if (!el) return;
-    el.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    el.scrollIntoView?.({ block: "nearest", inline: "center" });
     el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
     el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     el.click();
@@ -125,9 +125,9 @@ export function setup(ctx) {
     const isAlreadyOpen = () =>
       Boolean(
         Array.from(document.querySelectorAll("button, [role='tab'], div, span")).find((el) => {
-          const r = el.getBoundingClientRect();
+          if (el.closest("#spindle-ps-overlay")) return false;
           const t = (el.textContent || "").trim();
-          return r.width > 0 && r.top >= 0 && r.top <= 90 && (t === "프리셋" || t === "Weaver" || t === "Council");
+          return t === "프리셋" || t === "Weaver" || t === "Council" || t === "요약";
         })
       );
 
@@ -141,7 +141,7 @@ export function setup(ctx) {
 
     if (topButtons.length > 0) {
       simulateClick(topButtons[topButtons.length - 1]);
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < 10; i++) {
         await sleep(120);
         if (isAlreadyOpen()) return true;
       }
@@ -149,89 +149,113 @@ export function setup(ctx) {
     return false;
   }
 
-  // 상단 탭 바("프리셋", "요약" 등) 찾아서 클릭
+  // 상단 가로 스크롤 탭 바("프리셋", "요약") — 화면 밖으로 밀려 있어도 찾아서 스크롤 후 클릭
   async function clickSettingsTopTab(tabLabel) {
-    const tabs = Array.from(document.querySelectorAll("button, [role='tab'], div, span")).filter((el) => {
+    const candidates = Array.from(document.querySelectorAll("button, [role='tab'], div, span")).filter((el) => {
       if (el.closest("#spindle-ps-overlay")) return false;
       if (el.children.length > 2) return false;
+      const t = (el.textContent || "").trim();
+      if (t !== tabLabel) return false;
       const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0 && r.top >= 0 && r.top <= 105;
+      // 가로 스크롤로 좌우 화면 밖에 나가 있어도 top 좌표는 0~110px 범위에 있음
+      return r.height > 12 && r.top >= 0 && r.top <= 110;
     });
 
-    const target = tabs.find((el) => (el.textContent || "").trim() === tabLabel);
-    if (target) {
-      const clickable = target.closest("button, [role='tab']") || target;
+    if (candidates.length > 0) {
+      const clickable = candidates[0].closest("button, [role='tab']") || candidates[0];
+      clickable.scrollIntoView?.({ block: "nearest", inline: "center" });
+      await sleep(120);
       simulateClick(clickable);
-      await sleep(240);
+      await sleep(280);
       return true;
     }
     return false;
   }
 
   // 열린 드롭다운 목록에서 키워드와 일치하는 항목 클릭
-  async function pickDropdownItem(keyword) {
+  async function pickDropdownItem(keyword, triggerEl) {
     if (!keyword) return false;
     const kw = keyword.trim().toLowerCase();
 
-    for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      // 1) 네이티브 <select>가 열려있거나 내부에 있는 경우
+      const selects = Array.from(document.querySelectorAll("select")).filter(
+        (s) => !s.closest("#spindle-ps-overlay")
+      );
+      for (const sel of selects) {
+        const opt = Array.from(sel.options).find((o) =>
+          (o.text || "").toLowerCase().includes(kw)
+        );
+        if (opt) {
+          sel.value = opt.value;
+          sel.dispatchEvent(new Event("change", { bubbles: true }));
+          await sleep(200);
+          return true;
+        }
+      }
+
+      // 2) 커스텀 드롭다운 팝업 아이템 탐색 (트리거 버튼 자체는 제외)
       const items = Array.from(
-        document.querySelectorAll("[role='option'], [role='menuitem'], li, button, div")
+        document.querySelectorAll("[role='option'], [role='menuitem'], li, button, div, span")
       ).filter((el) => {
         if (el.closest("#spindle-ps-overlay")) return false;
+        if (triggerEl && (el === triggerEl || triggerEl.contains(el))) return false;
         if (el.children.length > 3) return false;
         const r = el.getBoundingClientRect();
-        // 드롭다운 팝업은 보통 화면 상단 95px 아래쪽에 뜸
-        if (r.width <= 60 || r.height <= 16 || r.top < 95) return false;
+        if (r.width <= 50 || r.height <= 16 || r.top < 95) return false;
         const txt = (el.innerText || el.textContent || "").trim().toLowerCase();
-        return txt.includes(kw) && txt.length <= kw.length + 45;
+        return txt.includes(kw) && txt.length <= kw.length + 50;
       });
 
       if (items.length > 0) {
         items.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
-        simulateClick(items[0]);
-        await sleep(220);
+        const clickTarget = items[0].closest("button, [role='option'], [role='menuitem'], li") || items[0];
+        simulateClick(clickTarget);
+        await sleep(260);
         return true;
       }
-      await sleep(120);
+      await sleep(130);
     }
     return false;
   }
 
-  // 1) Loom 프리셋 전환 ("프리셋" 탭 -> Loom 바로 아래 프리셋 드롭다운 클릭 -> 프리셋 선택)
+  // 1) Loom 프리셋 전환 ("프리셋" 탭 -> "(블록 N개)" 프리셋 드롭다운 클릭 -> 프리셋 선택)
   async function switchLoomPreset(presetName) {
     if (!presetName || !presetName.trim()) return null;
     const tabOk = await clickSettingsTopTab("프리셋");
     if (!tabOk) return false;
 
-    // "Loom" 제목 아래에 있는 드롭다운 버튼 찾기 (예: "유저 사칭 (블록 23개)")
-    const candidates = Array.from(document.querySelectorAll("button, [role='combobox'], [aria-haspopup='listbox']")).filter((el) => {
+    // "(블록" 텍스트를 포함하거나 Loom 제목 바로 아래(top 115~260px)에 있는 드롭다운 버튼 찾기
+    const allBtns = Array.from(
+      document.querySelectorAll("button, [role='combobox'], [aria-haspopup='listbox'], select")
+    ).filter((el) => {
       if (el.closest("#spindle-ps-overlay")) return false;
       const r = el.getBoundingClientRect();
-      return r.width >= 140 && r.height >= 28 && r.top >= 110 && r.top <= 260;
+      return r.width >= 130 && r.height >= 28 && r.top >= 110 && r.top <= 270;
     });
 
-    if (candidates.length === 0) return false;
-    candidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-    simulateClick(candidates[0]);
-    await sleep(240);
+    const presetBtn =
+      allBtns.find((b) => /\(블록|\(\d+/.test(b.innerText || b.textContent || "")) ||
+      allBtns.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0];
 
-    return await pickDropdownItem(presetName);
+    if (!presetBtn) return false;
+
+    // 이미 원하는 프리셋이 선택되어 있으면 바로 성공 처리
+    if ((presetBtn.innerText || presetBtn.textContent || "").toLowerCase().includes(presetName.trim().toLowerCase())) {
+      return true;
+    }
+
+    simulateClick(presetBtn);
+    await sleep(280);
+    return await pickDropdownItem(presetName, presetBtn);
   }
 
-  // 2) 요약 모델 전환 ("요약" 탭 -> "전용 연결" 펼치기 -> "연결 프로필" 드롭다운 클릭 -> 모델 프로필 선택)
+  // 2) 요약 모델 전환 ("요약" 탭 -> "전용 연결" 펼치기 -> "연결 프로필" 아래 드롭다운 클릭 -> 프로필 선택)
   async function switchSummaryProfile(profileName) {
     if (!profileName || !profileName.trim()) return null;
     const tabOk = await clickSettingsTopTab("요약");
     if (!tabOk) return false;
 
-    // "전용 연결" 아코디언이 닫혀있으면 열기
-    const dedicatedHeader = Array.from(document.querySelectorAll("button, div, span")).find((el) => {
-      if (el.closest("#spindle-ps-overlay")) return false;
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0 && (el.textContent || "").trim() === "전용 연결";
-    });
-
-    // "연결 프로필" 라벨이 보이는지 확인하고, 안 보이면 "전용 연결" 클릭해서 펼침
     const findConnProfileLabel = () =>
       Array.from(document.querySelectorAll("label, div, span, p")).find((el) => {
         if (el.closest("#spindle-ps-overlay")) return false;
@@ -240,29 +264,39 @@ export function setup(ctx) {
       });
 
     let lbl = findConnProfileLabel();
-    if (!lbl && dedicatedHeader) {
-      simulateClick(dedicatedHeader.closest("button") || dedicatedHeader);
-      await sleep(240);
-      lbl = findConnProfileLabel();
+    if (!lbl) {
+      const dedicatedHeader = Array.from(document.querySelectorAll("button, div, span")).find((el) => {
+        if (el.closest("#spindle-ps-overlay")) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && (el.textContent || "").trim() === "전용 연결";
+      });
+      if (dedicatedHeader) {
+        simulateClick(dedicatedHeader.closest("button") || dedicatedHeader);
+        await sleep(280);
+        lbl = findConnProfileLabel();
+      }
     }
 
     if (!lbl) return false;
 
-    // "연결 프로필" 라벨 바로 아래에 있는 드롭다운 버튼 클릭
     const lblRect = lbl.getBoundingClientRect();
     const dropdownBtn = Array.from(
-      document.querySelectorAll("button, [role='combobox'], [aria-haspopup='listbox']")
+      document.querySelectorAll("button, [role='combobox'], [aria-haspopup='listbox'], select")
     ).find((btn) => {
       if (btn.closest("#spindle-ps-overlay")) return false;
       const r = btn.getBoundingClientRect();
-      return r.width >= 140 && r.height >= 30 && r.top >= lblRect.bottom - 4 && r.top <= lblRect.bottom + 80;
+      return r.width >= 140 && r.height >= 30 && r.top >= lblRect.bottom - 4 && r.top <= lblRect.bottom + 90;
     });
 
     if (!dropdownBtn) return false;
-    simulateClick(dropdownBtn);
-    await sleep(240);
 
-    return await pickDropdownItem(profileName);
+    if ((dropdownBtn.innerText || dropdownBtn.textContent || "").toLowerCase().includes(profileName.trim().toLowerCase())) {
+      return true;
+    }
+
+    simulateClick(dropdownBtn);
+    await sleep(280);
+    return await pickDropdownItem(profileName, dropdownBtn);
   }
 
   async function applyMode(modeKey) {
@@ -277,7 +311,7 @@ export function setup(ctx) {
     }
 
     isApplying = true;
-    showToast(`⏳ [${cfg.label}] 전환 중...`, 2000);
+    showToast(`⏳ [${cfg.label}] 전환 중...`, 2200);
 
     try {
       const profiles = (await ctx.connections?.list()) || [];
@@ -296,7 +330,7 @@ export function setup(ctx) {
         }
       }
 
-      // 2. 프리셋 또는 요약 모델 전환이 설정된 경우 설정 모달 열어서 전환
+      // 2. 프리셋 또는 요약 모델 전환
       const needModal = Boolean(cfg.presetName || cfg.summaryProfileId);
       let openedByUs = false;
 
@@ -316,12 +350,12 @@ export function setup(ctx) {
           }
         }
 
-        // 우리가 열었던 설정창이면 우측 상단 X 버튼으로 닫기
         if (openedByUs) {
           const closeBtn = Array.from(document.querySelectorAll("button")).find((btn) => {
             if (btn.closest("#spindle-ps-overlay")) return false;
             const r = btn.getBoundingClientRect();
-            return r.width > 0 && r.top >= 85 && r.top <= 165 && r.left >= window.innerWidth * 0.82 && (btn.textContent || "").trim() === "✕";
+            const txt = (btn.textContent || "").trim();
+            return r.width > 0 && r.top >= 80 && r.top <= 170 && r.left >= window.innerWidth * 0.8 && (txt === "✕" || txt === "×");
           });
           if (closeBtn) simulateClick(closeBtn);
           else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
@@ -329,7 +363,7 @@ export function setup(ctx) {
       }
 
       setActiveMode(modeKey);
-      showToast(`✅ [${cfg.label}] ${status.join(" · ")}`, 3200);
+      showToast(`✅ [${cfg.label}] ${status.join(" · ")}`, 3400);
     } catch (err) {
       showToast(`❌ 전환 실패: ${err?.message || err}`);
     } finally {
@@ -479,7 +513,6 @@ export function setup(ctx) {
           상단 <b>[👤 사칭X / 🎭 사칭O]</b> 버튼을 <b>짧게 터치하면 즉시 전환</b>되고, <b>길게 누르면</b> 이 설정창이 열립니다.
         </div>
 
-        <!-- 슬롯 1: 사칭 X -->
         <div class="sps-box">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <span style="font-weight:700; font-size:13.5px; color:#e5e7eb;">👤 사칭 X (일반 모드)</span>
@@ -493,7 +526,6 @@ export function setup(ctx) {
           <select class="sps-select" id="sps-off-sum"></select>
         </div>
 
-        <!-- 슬롯 2: 사칭 O -->
         <div class="sps-box" style="border-color: rgba(139,92,246,0.35);">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <span style="font-weight:700; font-size:13.5px; color:#c4b5fd;">🎭 사칭 O (유저사칭 모드)</span>
@@ -511,7 +543,6 @@ export function setup(ctx) {
           💾 설정 저장하기
         </button>
 
-        <!-- 유저사칭 캐릭터 자동 전환 -->
         <div class="sps-box">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <span style="font-size:12.5px; font-weight:700; color:#d1d5db;">유저사칭 캐릭터 (입장 시 자동 사칭O)</span>
