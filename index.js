@@ -71,7 +71,7 @@ export function setup(ctx) {
     } catch (_) {}
   }
 
-  function showToast(msg, duration = 2800) {
+  function showToast(msg, duration = 3200) {
     let toast = document.getElementById("spindle-ps-toast");
     if (!toast) {
       toast = document.createElement("div");
@@ -95,14 +95,50 @@ export function setup(ctx) {
   }
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const norm = (s) => (s || "").replace(/\s+/g, "").toLowerCase();
 
-  function simulateClick(el) {
-    if (!el) return;
-    el.scrollIntoView?.({ block: "nearest", inline: "center" });
-    el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
-    el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
-    el.click();
-    el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+  // React 내부 __reactProps$의 onClick / onPointerDown / onMouseDown을 직접 찾아 실행
+  function triggerReactClick(el) {
+    if (!el) return false;
+    let cur = el;
+    let invoked = false;
+
+    while (cur && cur !== document.body) {
+      const propKey = Object.keys(cur).find((k) => k.startsWith("__reactProps$"));
+      if (propKey && cur[propKey]) {
+        const props = cur[propKey];
+        const fakeEvent = {
+          preventDefault() {},
+          stopPropagation() {},
+          target: cur,
+          currentTarget: cur,
+          button: 0,
+          buttons: 1,
+          type: "click",
+          nativeEvent: new MouseEvent("click", { bubbles: true })
+        };
+        if (typeof props.onPointerDown === "function") {
+          try { props.onPointerDown({ ...fakeEvent, type: "pointerdown" }); invoked = true; } catch (_) {}
+        }
+        if (typeof props.onMouseDown === "function") {
+          try { props.onMouseDown({ ...fakeEvent, type: "mousedown" }); invoked = true; } catch (_) {}
+        }
+        if (typeof props.onClick === "function") {
+          try { props.onClick(fakeEvent); invoked = true; } catch (_) {}
+        }
+        if (invoked) break;
+      }
+      cur = cur.parentElement;
+    }
+
+    // 일반 DOM 클릭도 병행 실행
+    try {
+      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
+      el.click();
+    } catch (_) {}
+
+    return invoked;
   }
 
   async function getActiveCharacterInfo() {
@@ -124,10 +160,11 @@ export function setup(ctx) {
   async function ensureSettingsModalOpen() {
     const isAlreadyOpen = () =>
       Boolean(
-        Array.from(document.querySelectorAll("button, [role='tab'], div, span")).find((el) => {
+        Array.from(document.querySelectorAll("*")).find((el) => {
           if (el.closest("#spindle-ps-overlay")) return false;
+          if (el.children.length > 0) return false;
           const t = (el.textContent || "").trim();
-          return t === "프리셋" || t === "Weaver" || t === "Council" || t === "요약";
+          return t === "Weaver" || t === "Council";
         })
       );
 
@@ -140,163 +177,192 @@ export function setup(ctx) {
     });
 
     if (topButtons.length > 0) {
-      simulateClick(topButtons[topButtons.length - 1]);
-      for (let i = 0; i < 10; i++) {
-        await sleep(120);
+      triggerReactClick(topButtons[topButtons.length - 1]);
+      for (let i = 0; i < 12; i++) {
+        await sleep(100);
         if (isAlreadyOpen()) return true;
       }
     }
     return false;
   }
 
-  // 상단 가로 스크롤 탭 바("프리셋", "요약") — 화면 밖으로 밀려 있어도 찾아서 스크롤 후 클릭
+  // 상단 가로 탭 바("프리셋", "요약") — 화면 밖 가로 스크롤 위치에 있어도 React 핸들러로 직접 전환
   async function clickSettingsTopTab(tabLabel) {
-    const candidates = Array.from(document.querySelectorAll("button, [role='tab'], div, span")).filter((el) => {
+    const allLeaves = Array.from(document.querySelectorAll("*")).filter((el) => {
       if (el.closest("#spindle-ps-overlay")) return false;
-      if (el.children.length > 2) return false;
-      const t = (el.textContent || "").trim();
-      if (t !== tabLabel) return false;
-      const r = el.getBoundingClientRect();
-      // 가로 스크롤로 좌우 화면 밖에 나가 있어도 top 좌표는 0~110px 범위에 있음
-      return r.height > 12 && r.top >= 0 && r.top <= 110;
+      if (el.children.length > 0) return false;
+      return (el.textContent || "").trim() === tabLabel;
     });
 
-    if (candidates.length > 0) {
-      const clickable = candidates[0].closest("button, [role='tab']") || candidates[0];
-      clickable.scrollIntoView?.({ block: "nearest", inline: "center" });
-      await sleep(120);
-      simulateClick(clickable);
-      await sleep(280);
-      return true;
+    for (const leaf of allLeaves) {
+      const btn = leaf.closest("button, [role='tab'], [role='button']") || leaf;
+      const r = btn.getBoundingClientRect();
+      // 탭 바는 항상 화면 상단(top 0 ~ 120px)에 위치 (가로 스크롤로 left는 음수나 화면 초과일 수 있음)
+      if (r.top >= 0 && r.top <= 120) {
+        if (btn.parentElement) {
+          btn.parentElement.scrollLeft = btn.offsetLeft - 40;
+        }
+        triggerReactClick(btn);
+        await sleep(300);
+        return true;
+      }
     }
     return false;
   }
 
-  // 열린 드롭다운 목록에서 키워드와 일치하는 항목 클릭
-  async function pickDropdownItem(keyword, triggerEl) {
-    if (!keyword) return false;
-    const kw = keyword.trim().toLowerCase();
+  // 드롭다운을 연 뒤 새로 렌더링된 선택지에서 키워드 매칭 항목 클릭
+  async function pickFromOpenedMenu(keyword, beforeNodes, triggerEl) {
+    const kw = norm(keyword);
+    if (!kw) return false;
 
-    for (let attempt = 0; attempt < 6; attempt++) {
-      // 1) 네이티브 <select>가 열려있거나 내부에 있는 경우
+    for (let attempt = 0; attempt < 8; attempt++) {
+      // 1) 네이티브 <select> 확인
       const selects = Array.from(document.querySelectorAll("select")).filter(
         (s) => !s.closest("#spindle-ps-overlay")
       );
       for (const sel of selects) {
-        const opt = Array.from(sel.options).find((o) =>
-          (o.text || "").toLowerCase().includes(kw)
-        );
+        const opt = Array.from(sel.options).find((o) => norm(o.text).includes(kw));
         if (opt) {
           sel.value = opt.value;
+          const propKey = Object.keys(sel).find((k) => k.startsWith("__reactProps$"));
+          if (propKey && typeof sel[propKey]?.onChange === "function") {
+            sel[propKey].onChange({ target: sel, currentTarget: sel });
+          }
           sel.dispatchEvent(new Event("change", { bubbles: true }));
-          await sleep(200);
+          await sleep(220);
           return true;
         }
       }
 
-      // 2) 커스텀 드롭다운 팝업 아이템 탐색 (트리거 버튼 자체는 제외)
-      const items = Array.from(
-        document.querySelectorAll("[role='option'], [role='menuitem'], li, button, div, span")
-      ).filter((el) => {
+      // 2) 드롭다운 클릭 이후 새로 나타난 DOM 요소 우선 검색
+      const allElems = Array.from(document.querySelectorAll("*")).filter((el) => {
         if (el.closest("#spindle-ps-overlay")) return false;
         if (triggerEl && (el === triggerEl || triggerEl.contains(el))) return false;
-        if (el.children.length > 3) return false;
         const r = el.getBoundingClientRect();
-        if (r.width <= 50 || r.height <= 16 || r.top < 95) return false;
-        const txt = (el.innerText || el.textContent || "").trim().toLowerCase();
-        return txt.includes(kw) && txt.length <= kw.length + 50;
+        if (r.width < 40 || r.height < 16) return false;
+        const txt = norm(el.innerText || el.textContent || "");
+        return txt.includes(kw) && txt.length <= kw.length + 35;
       });
 
-      if (items.length > 0) {
-        items.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
-        const clickTarget = items[0].closest("button, [role='option'], [role='menuitem'], li") || items[0];
-        simulateClick(clickTarget);
-        await sleep(260);
+      const newlyRendered = allElems.filter((el) => !beforeNodes.has(el));
+      const candidates = newlyRendered.length > 0 ? newlyRendered : allElems;
+
+      if (candidates.length > 0) {
+        // 텍스트 길이가 가장 짧은(가장 안쪽) 요소 선택 후 React 클릭 실행
+        candidates.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
+        const target =
+          candidates[0].closest("[role='option'], [role='menuitem'], [data-radix-collection-item], button, li") ||
+          candidates[0];
+        triggerReactClick(target);
+        await sleep(280);
         return true;
       }
+
       await sleep(130);
     }
     return false;
   }
 
-  // 1) Loom 프리셋 전환 ("프리셋" 탭 -> "(블록 N개)" 프리셋 드롭다운 클릭 -> 프리셋 선택)
+  // 1) Loom 프리셋 전환 ("프리셋" 탭 -> "(블록 N개)" 드롭다운 클릭 -> 프리셋 선택)
   async function switchLoomPreset(presetName) {
     if (!presetName || !presetName.trim()) return null;
     const tabOk = await clickSettingsTopTab("프리셋");
     if (!tabOk) return false;
 
-    // "(블록" 텍스트를 포함하거나 Loom 제목 바로 아래(top 115~260px)에 있는 드롭다운 버튼 찾기
-    const allBtns = Array.from(
-      document.querySelectorAll("button, [role='combobox'], [aria-haspopup='listbox'], select")
-    ).filter((el) => {
+    // 화면에 "Loom" 헤더가 보일 때까지 대기
+    for (let i = 0; i < 6; i++) {
+      const hasLoom = Array.from(document.querySelectorAll("*")).some(
+        (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "Loom"
+      );
+      if (hasLoom) break;
+      await sleep(100);
+    }
+
+    // "(블록 N개)" 텍스트를 포함한 드롭다운 버튼 탐색
+    const blockLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
       if (el.closest("#spindle-ps-overlay")) return false;
+      if (el.children.length > 1) return false;
       const r = el.getBoundingClientRect();
-      return r.width >= 130 && r.height >= 28 && r.top >= 110 && r.top <= 270;
+      if (r.width < 60 || r.height < 16 || r.top < 110 || r.top > 290) return false;
+      return /\(블록\s*\d+개\)/.test(el.textContent || "");
     });
 
-    const presetBtn =
-      allBtns.find((b) => /\(블록|\(\d+/.test(b.innerText || b.textContent || "")) ||
-      allBtns.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0];
+    const trigger = blockLeaf?.closest("button, [role='combobox'], [role='button'], [aria-haspopup]") || blockLeaf;
+    if (!trigger) return false;
 
-    if (!presetBtn) return false;
-
-    // 이미 원하는 프리셋이 선택되어 있으면 바로 성공 처리
-    if ((presetBtn.innerText || presetBtn.textContent || "").toLowerCase().includes(presetName.trim().toLowerCase())) {
+    // 이미 원하는 프리셋이면 패스
+    if (norm(trigger.innerText || trigger.textContent).includes(norm(presetName))) {
       return true;
     }
 
-    simulateClick(presetBtn);
-    await sleep(280);
-    return await pickDropdownItem(presetName, presetBtn);
+    const beforeNodes = new Set(document.querySelectorAll("*"));
+    triggerReactClick(trigger);
+    await sleep(260);
+    return await pickFromOpenedMenu(presetName, beforeNodes, trigger);
   }
 
-  // 2) 요약 모델 전환 ("요약" 탭 -> "전용 연결" 펼치기 -> "연결 프로필" 아래 드롭다운 클릭 -> 프로필 선택)
+  // 2) 요약 전용 연결 모델 전환 ("요약" 탭 -> "전용 연결" 열기 -> "연결 프로필" 아래 드롭다운 선택)
   async function switchSummaryProfile(profileName) {
     if (!profileName || !profileName.trim()) return null;
     const tabOk = await clickSettingsTopTab("요약");
     if (!tabOk) return false;
 
     const findConnProfileLabel = () =>
-      Array.from(document.querySelectorAll("label, div, span, p")).find((el) => {
+      Array.from(document.querySelectorAll("*")).find((el) => {
         if (el.closest("#spindle-ps-overlay")) return false;
+        if (el.children.length > 0) return false;
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0 && (el.textContent || "").trim() === "연결 프로필";
       });
 
     let lbl = findConnProfileLabel();
     if (!lbl) {
-      const dedicatedHeader = Array.from(document.querySelectorAll("button, div, span")).find((el) => {
+      const dedicatedLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
         if (el.closest("#spindle-ps-overlay")) return false;
+        if (el.children.length > 0) return false;
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0 && (el.textContent || "").trim() === "전용 연결";
       });
-      if (dedicatedHeader) {
-        simulateClick(dedicatedHeader.closest("button") || dedicatedHeader);
-        await sleep(280);
+      if (dedicatedLeaf) {
+        triggerReactClick(dedicatedLeaf.closest("button, [role='button']") || dedicatedLeaf);
+        await sleep(300);
         lbl = findConnProfileLabel();
       }
     }
 
     if (!lbl) return false;
+    lbl.scrollIntoView?.({ block: "center", inline: "nearest" });
+    await sleep(120);
 
     const lblRect = lbl.getBoundingClientRect();
-    const dropdownBtn = Array.from(
-      document.querySelectorAll("button, [role='combobox'], [aria-haspopup='listbox'], select")
-    ).find((btn) => {
-      if (btn.closest("#spindle-ps-overlay")) return false;
-      const r = btn.getBoundingClientRect();
-      return r.width >= 140 && r.height >= 30 && r.top >= lblRect.bottom - 4 && r.top <= lblRect.bottom + 90;
+    // "연결 프로필" 라벨 아래쪽에 있는 드롭다운 버튼 탐색
+    const triggerCandidates = Array.from(
+      document.querySelectorAll("button, [role='combobox'], [role='button'], [aria-haspopup], select")
+    ).filter((el) => {
+      if (el.closest("#spindle-ps-overlay")) return false;
+      if (el === lbl || el.contains(lbl)) return false;
+      const r = el.getBoundingClientRect();
+      return (
+        r.width >= 160 &&
+        r.height >= 34 &&
+        r.height <= 95 &&
+        r.top >= lblRect.bottom - 2 &&
+        r.top <= lblRect.bottom + 90
+      );
     });
 
-    if (!dropdownBtn) return false;
+    if (triggerCandidates.length === 0) return false;
+    triggerCandidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+    const trigger = triggerCandidates[0];
 
-    if ((dropdownBtn.innerText || dropdownBtn.textContent || "").toLowerCase().includes(profileName.trim().toLowerCase())) {
+    if (norm(trigger.innerText || trigger.textContent).includes(norm(profileName))) {
       return true;
     }
 
-    simulateClick(dropdownBtn);
-    await sleep(280);
-    return await pickDropdownItem(profileName, dropdownBtn);
+    const beforeNodes = new Set(document.querySelectorAll("*"));
+    triggerReactClick(trigger);
+    await sleep(260);
+    return await pickFromOpenedMenu(profileName, beforeNodes, trigger);
   }
 
   async function applyMode(modeKey) {
@@ -355,15 +421,21 @@ export function setup(ctx) {
             if (btn.closest("#spindle-ps-overlay")) return false;
             const r = btn.getBoundingClientRect();
             const txt = (btn.textContent || "").trim();
-            return r.width > 0 && r.top >= 80 && r.top <= 170 && r.left >= window.innerWidth * 0.8 && (txt === "✕" || txt === "×");
+            return (
+              r.width > 0 &&
+              r.top >= 80 &&
+              r.top <= 170 &&
+              r.left >= window.innerWidth * 0.8 &&
+              (txt === "✕" || txt === "×" || btn.querySelector("svg"))
+            );
           });
-          if (closeBtn) simulateClick(closeBtn);
+          if (closeBtn) triggerReactClick(closeBtn);
           else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
         }
       }
 
       setActiveMode(modeKey);
-      showToast(`✅ [${cfg.label}] ${status.join(" · ")}`, 3400);
+      showToast(`✅ [${cfg.label}] ${status.join(" · ")}`, 3600);
     } catch (err) {
       showToast(`❌ 전환 실패: ${err?.message || err}`);
     } finally {
