@@ -126,6 +126,7 @@ export function setup(ctx) {
         (typeof props.onClick === "function" ||
           typeof props.onPointerDown === "function" ||
           typeof props.onMouseDown === "function" ||
+          typeof props.onTouchStart === "function" ||
           typeof props.onTouchEnd === "function");
       if (
         hasHandler ||
@@ -142,11 +143,16 @@ export function setup(ctx) {
     return el;
   }
 
-  function triggerReactClick(el) {
+  // 안드로이드 WebView 실제 TouchEvent + PointerEvent + React Props 동시 실행
+  function triggerNativeTap(el) {
     if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const cx = Math.max(1, rect.left + rect.width / 2);
+    const cy = Math.max(1, rect.top + rect.height / 2);
+
+    // 1) React 내부 핸들러 직접 호출 (상위 래퍼까지 탐색)
     let cur = el;
     let invoked = false;
-
     while (cur && cur !== document.body) {
       const props = getReactProps(cur);
       if (props) {
@@ -158,8 +164,11 @@ export function setup(ctx) {
           button: 0,
           buttons: 1,
           type: "click",
-          nativeEvent: new MouseEvent("click", { bubbles: true })
+          nativeEvent: new MouseEvent("click", { bubbles: true, clientX: cx, clientY: cy })
         };
+        if (typeof props.onTouchStart === "function") {
+          try { props.onTouchStart({ ...fakeEvent, type: "touchstart" }); invoked = true; } catch (_) {}
+        }
         if (typeof props.onPointerDown === "function") {
           try { props.onPointerDown({ ...fakeEvent, type: "pointerdown" }); invoked = true; } catch (_) {}
         }
@@ -177,15 +186,47 @@ export function setup(ctx) {
       cur = cur.parentElement;
     }
 
+    // 2) 브라우저 표준 TouchEvent (안드로이드 WebView 터치 리스너 대응)
     try {
-      const rect = el.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
+      if (typeof Touch === "function" && typeof TouchEvent === "function") {
+        const touchObj = new Touch({
+          identifier: Date.now(),
+          target: el,
+          clientX: cx,
+          clientY: cy,
+          pageX: cx + window.scrollX,
+          pageY: cy + window.scrollY,
+          radiusX: 4,
+          radiusY: 4,
+          rotationAngle: 0,
+          force: 1
+        });
+        el.dispatchEvent(new TouchEvent("touchstart", {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          touches: [touchObj],
+          targetTouches: [touchObj],
+          changedTouches: [touchObj]
+        }));
+        el.dispatchEvent(new TouchEvent("touchend", {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          touches: [],
+          targetTouches: [],
+          changedTouches: [touchObj]
+        }));
+      }
+    } catch (_) {}
+
+    // 3) Pointer + Mouse + click 이벤트
+    try {
       const common = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 };
-      el.dispatchEvent(new PointerEvent("pointerdown", { ...common, pointerType: "touch", isPrimary: true }));
-      el.dispatchEvent(new MouseEvent("mousedown", common));
-      el.dispatchEvent(new PointerEvent("pointerup", { ...common, pointerType: "touch", isPrimary: true }));
-      el.dispatchEvent(new MouseEvent("mouseup", common));
+      el.dispatchEvent(new PointerEvent("pointerdown", { ...common, pointerId: 1, pointerType: "touch", isPrimary: true }));
+      el.dispatchEvent(new MouseEvent("mousedown", { ...common, buttons: 1 }));
+      el.dispatchEvent(new PointerEvent("pointerup", { ...common, pointerId: 1, pointerType: "touch", isPrimary: true }));
+      el.dispatchEvent(new MouseEvent("mouseup", { ...common, buttons: 0 }));
       el.click();
     } catch (_) {}
 
@@ -246,7 +287,7 @@ export function setup(ctx) {
     });
 
     if (topButtons.length > 0) {
-      triggerReactClick(topButtons[topButtons.length - 1]);
+      triggerNativeTap(topButtons[topButtons.length - 1]);
       for (let i = 0; i < 12; i++) {
         await sleep(100);
         if (isSettingsDrawerOpen()) return true;
@@ -275,7 +316,7 @@ export function setup(ctx) {
           p = p.parentElement;
         }
         await sleep(80);
-        triggerReactClick(btn);
+        triggerNativeTap(btn);
         await sleep(340);
         return true;
       }
@@ -283,13 +324,11 @@ export function setup(ctx) {
     return false;
   }
 
-  // 새로 열린 드롭다운/바텀시트에서 프로필 이름 또는 모델명 일치 항목 클릭 (길이 제한 제거)
   async function pickProfileFromOpenedSheet(keywords, beforeNodes, triggerEl) {
     const kws = keywords.map(norm).filter(Boolean);
     if (kws.length === 0) return false;
 
     for (let attempt = 0; attempt < 12; attempt++) {
-      // 1) 네이티브 <select> 확인
       const selects = Array.from(document.querySelectorAll("select")).filter(
         (s) => !s.closest("#spindle-ps-overlay")
       );
@@ -304,7 +343,6 @@ export function setup(ctx) {
         }
       }
 
-      // 2) 새로 렌더링된 요소 중 가장 안쪽(텍스트 노드를 가진 leaf) 요소 탐색
       const leafMatches = Array.from(document.querySelectorAll("*")).filter((el) => {
         if (el.closest("#spindle-ps-overlay")) return false;
         if (triggerEl && (el === triggerEl || triggerEl.contains(el))) return false;
@@ -317,10 +355,9 @@ export function setup(ctx) {
       });
 
       if (leafMatches.length > 0) {
-        // 정확한 이름 매칭 우선
         leafMatches.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
         const clickTarget = findClickableWrapper(leafMatches[0]);
-        triggerReactClick(clickTarget);
+        triggerNativeTap(clickTarget);
         await sleep(320);
         return true;
       }
@@ -369,12 +406,11 @@ export function setup(ctx) {
         (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "전용 연결"
       );
       if (dedicatedLeaf) {
-        triggerReactClick(findClickableWrapper(dedicatedLeaf));
+        triggerNativeTap(findClickableWrapper(dedicatedLeaf));
         await sleep(350);
       }
     }
 
-    // 1순위: 혹시 <select>가 있으면 즉시 값 변경
     const selects = Array.from(document.querySelectorAll("select")).filter(
       (s) => !s.closest("#spindle-ps-overlay")
     );
@@ -387,7 +423,6 @@ export function setup(ctx) {
       }
     }
 
-    // 2순위: "연결 프로필" 라벨 아래 카드 버튼 찾기
     const lbl = Array.from(document.querySelectorAll("*")).find(
       (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "연결 프로필"
     );
@@ -397,23 +432,23 @@ export function setup(ctx) {
     await sleep(140);
     const lblRect = lbl.getBoundingClientRect();
 
-    // 라벨 바로 아래에 있는 텍스트(예: "gemini 3.7 flash" 또는 "openrouter / ...")를 먼저 찾고 그 클릭 래퍼로 이동
-    const underLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
+    // "연결 프로필" 바로 아래의 모든 후보(카드 컨테이너, 안쪽 텍스트, 우측 ∨ 화살표 svg) 수집
+    const underElements = Array.from(document.querySelectorAll("*")).filter((el) => {
       if (el.closest("#spindle-ps-overlay")) return false;
-      if (el.children.length > 0) return false;
+      if (el === lbl || el.contains(lbl)) return false;
       const r = el.getBoundingClientRect();
       return (
-        r.width > 10 &&
-        r.height > 10 &&
+        r.width > 8 &&
+        r.height > 8 &&
         r.top >= lblRect.bottom &&
-        r.top <= lblRect.bottom + 85 &&
-        (el.textContent || "").trim().length > 0
+        r.top <= lblRect.bottom + 85
       );
     });
 
-    if (!underLeaf) return { ok: false, reason: "버튼미발견" };
+    if (underElements.length === 0) return { ok: false, reason: "버튼미발견" };
+    underElements.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
 
-    const trigger = findClickableWrapper(underLeaf);
+    const trigger = findClickableWrapper(underElements[0]);
     if (!trigger) return { ok: false, reason: "래퍼미발견" };
 
     // 이미 원하는 요약 모델이면 바로 성공 처리
@@ -423,10 +458,21 @@ export function setup(ctx) {
     }
 
     const beforeNodes = new Set(document.querySelectorAll("*"));
-    triggerReactClick(trigger);
-    await sleep(300);
 
-    // 팝업이 열리지 않았을 경우 포커스 후 키보드 열기
+    // 1차 시도: 래퍼 컨테이너에 Touch + Pointer + React 핸들러 발사
+    triggerNativeTap(trigger);
+    await sleep(280);
+
+    // 2차 시도: 카드 내부 우측 ∨ 화살표 아이콘(svg) 또는 내부 텍스트에 직접 탭
+    if (document.querySelectorAll("*").length === beforeNodes.size) {
+      const innerSvg = trigger.querySelector("svg:last-of-type") || underElements[0];
+      if (innerSvg) {
+        triggerNativeTap(innerSvg);
+        await sleep(260);
+      }
+    }
+
+    // 3차 시도: 키보드 Enter / Space / ArrowDown
     if (document.querySelectorAll("*").length === beforeNodes.size) {
       trigger.focus?.();
       for (const key of ["Enter", " ", "ArrowDown"]) {
@@ -437,7 +483,7 @@ export function setup(ctx) {
     }
 
     if (document.querySelectorAll("*").length === beforeNodes.size) {
-      return { ok: false, reason: "메뉴안열림" };
+      return { ok: false, reason: `메뉴안열림(${trigger.tagName})` };
     }
 
     const picked = await pickProfileFromOpenedSheet([profileName, profileModel], beforeNodes, trigger);
@@ -506,7 +552,7 @@ export function setup(ctx) {
               (txt === "✕" || txt === "×" || btn.querySelector("svg"))
             );
           });
-          if (closeBtn) triggerReactClick(closeBtn);
+          if (closeBtn) triggerNativeTap(closeBtn);
           else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
         }
       }
