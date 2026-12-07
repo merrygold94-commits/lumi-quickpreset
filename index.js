@@ -110,22 +110,29 @@ export function setup(ctx) {
     return true;
   }
 
-  // 요소에서 위로 올라가며 실제 React 클릭/포인터 핸들러나 button/combobox 래퍼를 찾아 반환
+  function getReactProps(el) {
+    if (!el) return null;
+    const pk = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    return pk ? el[pk] : null;
+  }
+
   function findClickableWrapper(el) {
     if (!el) return null;
     let cur = el;
     while (cur && cur !== document.body) {
-      const pk = Object.keys(cur).find((k) => k.startsWith("__reactProps$"));
+      const props = getReactProps(cur);
       const hasHandler =
-        pk &&
-        (typeof cur[pk]?.onClick === "function" ||
-          typeof cur[pk]?.onPointerDown === "function" ||
-          typeof cur[pk]?.onMouseDown === "function");
+        props &&
+        (typeof props.onClick === "function" ||
+          typeof props.onPointerDown === "function" ||
+          typeof props.onMouseDown === "function" ||
+          typeof props.onTouchEnd === "function");
       if (
         hasHandler ||
         cur.tagName === "BUTTON" ||
         cur.getAttribute("role") === "combobox" ||
         cur.getAttribute("role") === "button" ||
+        cur.getAttribute("role") === "option" ||
         cur.hasAttribute("aria-haspopup")
       ) {
         return cur;
@@ -141,9 +148,8 @@ export function setup(ctx) {
     let invoked = false;
 
     while (cur && cur !== document.body) {
-      const propKey = Object.keys(cur).find((k) => k.startsWith("__reactProps$"));
-      if (propKey && cur[propKey]) {
-        const props = cur[propKey];
+      const props = getReactProps(cur);
+      if (props) {
         const fakeEvent = {
           preventDefault() {},
           stopPropagation() {},
@@ -160,6 +166,9 @@ export function setup(ctx) {
         if (typeof props.onMouseDown === "function") {
           try { props.onMouseDown({ ...fakeEvent, type: "mousedown" }); invoked = true; } catch (_) {}
         }
+        if (typeof props.onTouchEnd === "function") {
+          try { props.onTouchEnd({ ...fakeEvent, type: "touchend" }); invoked = true; } catch (_) {}
+        }
         if (typeof props.onClick === "function") {
           try { props.onClick(fakeEvent); invoked = true; } catch (_) {}
         }
@@ -169,10 +178,14 @@ export function setup(ctx) {
     }
 
     try {
-      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse", isPrimary: true }));
-      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
-      el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse", isPrimary: true }));
-      el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, button: 0 }));
+      const rect = el.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const common = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 };
+      el.dispatchEvent(new PointerEvent("pointerdown", { ...common, pointerType: "touch", isPrimary: true }));
+      el.dispatchEvent(new MouseEvent("mousedown", common));
+      el.dispatchEvent(new PointerEvent("pointerup", { ...common, pointerType: "touch", isPrimary: true }));
+      el.dispatchEvent(new MouseEvent("mouseup", common));
       el.click();
     } catch (_) {}
 
@@ -274,7 +287,7 @@ export function setup(ctx) {
     const kw = norm(keyword);
     if (!kw) return false;
 
-    for (let attempt = 0; attempt < 9; attempt++) {
+    for (let attempt = 0; attempt < 10; attempt++) {
       // 1) 네이티브 <select> 확인
       const selects = Array.from(document.querySelectorAll("select")).filter(
         (s) => !s.closest("#spindle-ps-overlay")
@@ -288,14 +301,14 @@ export function setup(ctx) {
         }
       }
 
-      // 2) 새로 렌더링된 팝업 아이템 확인
+      // 2) 새로 렌더링된 팝업/시트 내부 아이템 확인
       const allElems = Array.from(document.querySelectorAll("*")).filter((el) => {
         if (el.closest("#spindle-ps-overlay")) return false;
         if (triggerEl && (el === triggerEl || triggerEl.contains(el))) return false;
         const r = el.getBoundingClientRect();
         if (r.width < 30 || r.height < 14) return false;
         const txt = norm(el.innerText || el.textContent || "");
-        return txt.includes(kw) && txt.length <= kw.length + 60;
+        return txt.includes(kw) && txt.length <= kw.length + 70;
       });
 
       const newlyRendered = allElems.filter((el) => !beforeNodes.has(el));
@@ -305,11 +318,11 @@ export function setup(ctx) {
         candidates.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
         const clickTarget = findClickableWrapper(candidates[0]);
         triggerReactClick(clickTarget);
-        await sleep(300);
+        await sleep(320);
         return true;
       }
 
-      await sleep(130);
+      await sleep(140);
     }
     return false;
   }
@@ -335,7 +348,7 @@ export function setup(ctx) {
     return false;
   }
 
-  // 2) 요약 전용 연결 프로필 전환 (두 줄짜리 커스텀 카드형 트리거 래퍼 정밀 오픈)
+  // 2) 요약 전용 연결 프로필 전환
   async function switchSummaryProfile(profileName, profileModel) {
     if (!profileName || !profileName.trim()) return null;
     const tabOk = await clickSettingsTopTab("요약");
@@ -354,11 +367,11 @@ export function setup(ctx) {
       );
       if (dedicatedLeaf) {
         triggerReactClick(findClickableWrapper(dedicatedLeaf));
-        await sleep(320);
+        await sleep(340);
       }
     }
 
-    // 1순위: 혹시 숨겨진 <select>가 있으면 즉시 값 변경
+    // 1순위: 숨겨진 <select> 확인
     const selects = Array.from(document.querySelectorAll("select")).filter(
       (s) => !s.closest("#spindle-ps-overlay")
     );
@@ -371,18 +384,18 @@ export function setup(ctx) {
       }
     }
 
-    // 2순위: "연결 프로필" 라벨 바로 아래에 있는 두 줄짜리 카드 버튼 래퍼 탐색
+    // 2순위: "연결 프로필" 라벨 아래의 카드형 버튼 찾기
     const lbl = Array.from(document.querySelectorAll("*")).find(
       (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "연결 프로필"
     );
     if (!lbl) return false;
 
     lbl.scrollIntoView?.({ block: "center", inline: "nearest" });
-    await sleep(120);
+    await sleep(140);
     const lblRect = lbl.getBoundingClientRect();
 
-    // 라벨 아래쪽(lblRect.bottom ~ +95px)에 있는 요소를 찾고, 실제 클릭 가능한 최상위 버튼 래퍼로 변환
-    const innerCandidates = Array.from(document.querySelectorAll("*")).filter((el) => {
+    // 라벨 바로 아래에 있는 모든 요소 중 실제 클릭 가능한 버튼 래퍼 수집
+    const underElements = Array.from(document.querySelectorAll("*")).filter((el) => {
       if (el.closest("#spindle-ps-overlay")) return false;
       if (el === lbl || el.contains(lbl)) return false;
       const r = el.getBoundingClientRect();
@@ -391,17 +404,17 @@ export function setup(ctx) {
         r.height >= 36 &&
         r.height <= 95 &&
         r.top >= lblRect.bottom - 2 &&
-        r.top <= lblRect.bottom + 90
+        r.top <= lblRect.bottom + 95
       );
     });
 
-    if (innerCandidates.length === 0) return false;
-    innerCandidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+    if (underElements.length === 0) return false;
+    underElements.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
 
-    const trigger = findClickableWrapper(innerCandidates[0]);
+    const trigger = findClickableWrapper(underElements[0]);
     if (!trigger) return false;
 
-    // 이미 원하는 요약 모델이 선택되어 있으면 바로 성공 처리
+    // 이미 원하는 요약 모델이면 바로 성공 반환
     const curTxt = norm(trigger.innerText || trigger.textContent || "");
     if (curTxt.includes(kw)) {
       return true;
@@ -409,20 +422,18 @@ export function setup(ctx) {
 
     const beforeNodes = new Set(document.querySelectorAll("*"));
     triggerReactClick(trigger);
-    await sleep(260);
+    await sleep(280);
 
-    // 팝업이 안 열렸으면 포커스 + Enter / Space 키 전송
+    // 메뉴가 열리지 않았을 때 포커스 + Enter / Space / ArrowDown 전송
     if (document.querySelectorAll("*").length === beforeNodes.size) {
       trigger.focus?.();
-      trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
-      await sleep(160);
-      if (document.querySelectorAll("*").length === beforeNodes.size) {
-        trigger.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", keyCode: 32, bubbles: true }));
-        await sleep(160);
+      for (const key of ["Enter", " ", "ArrowDown"]) {
+        trigger.dispatchEvent(new KeyboardEvent("keydown", { key, code: key === " " ? "Space" : key, bubbles: true }));
+        await sleep(140);
+        if (document.querySelectorAll("*").length > beforeNodes.size) break;
       }
     }
 
-    // 프로필 이름 또는 모델명으로 열린 드롭다운 항목 선택
     const pickedByName = await pickFromOpenedMenu(profileName, beforeNodes, trigger);
     if (pickedByName) return true;
     if (profileModel) {
