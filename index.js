@@ -3,7 +3,7 @@ export function setup(ctx) {
 
   const btn = document.createElement("button");
   btn.id = "spindle-ps-probe";
-  btn.textContent = "🔎 API 메서드 확인";
+  btn.textContent = "🔎 키목록 확인";
   btn.style.cssText = `
     position: fixed; top: 8px; right: 92px; z-index: 2147483647;
     background: #8b5cf6; color: #fff; border: none; border-radius: 999px;
@@ -18,33 +18,20 @@ export function setup(ctx) {
       return [...new Set([...keys, ...proto])].filter((k) => k !== "constructor");
     };
 
-    let curSettings = null;
-    let curConn = null;
-    let curState = null;
-
-    try {
-      if (typeof ctx.settings?.getAll === "function") curSettings = await ctx.settings.getAll();
-      else if (typeof ctx.settings?.get === "function") curSettings = await ctx.settings.get();
-    } catch (e) { curSettings = String(e); }
-
-    try {
-      if (typeof ctx.connections?.getAll === "function") curConn = await ctx.connections.getAll();
-      else if (typeof ctx.connections?.getActive === "function") curConn = await ctx.connections.getActive();
-      else if (typeof ctx.connections?.list === "function") curConn = await ctx.connections.list();
-    } catch (e) { curConn = String(e); }
-
-    try {
-      if (typeof ctx.state?.get === "function") curState = await ctx.state.get();
-    } catch (e) { curState = String(e); }
+    let stateList = null;
+    let connList = null;
+    let connOrg = null;
+    try { stateList = await ctx.state.list(); } catch (e) { stateList = String(e); }
+    try { connList = await ctx.connections.list(); } catch (e) { connList = String(e); }
+    try { connOrg = await ctx.connections.organization?.(); } catch (e) { connOrg = String(e); }
 
     const out = JSON.stringify({
-      settingsMethods: inspect(ctx.settings),
-      connectionsMethods: inspect(ctx.connections),
-      stateMethods: inspect(ctx.state),
-      chatsMethods: inspect(ctx.chats),
-      curSettings: JSON.stringify(curSettings)?.slice(0, 600),
-      curConn: JSON.stringify(curConn)?.slice(0, 600),
-      curState: JSON.stringify(curState)?.slice(0, 400)
+      stateList,
+      connList,
+      connOrg,
+      settingsCoreMethods: inspect(ctx.settings?.core),
+      hostMethods: inspect(ctx.host),
+      clientMethods: inspect(ctx.client)
     }, null, 2);
 
     try {
