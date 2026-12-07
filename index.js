@@ -279,7 +279,7 @@ export function setup(ctx) {
     return false;
   }
 
-  // 1) Loom 프리셋 전환 (검증 완료된 <select> 직접 스캔)
+  // 1) Loom 프리셋 전환
   async function switchLoomPreset(presetName) {
     if (!presetName || !presetName.trim()) return null;
     const tabOk = await clickSettingsTopTab("프리셋");
@@ -300,7 +300,7 @@ export function setup(ctx) {
     return false;
   }
 
-  // 2) 요약 전용 연결 프로필 전환 (<select> 직접 스캔 우선 적용)
+  // 2) 요약 전용 연결 프로필 전환
   async function switchSummaryProfile(profileName) {
     if (!profileName || !profileName.trim()) return null;
     const tabOk = await clickSettingsTopTab("요약");
@@ -308,7 +308,6 @@ export function setup(ctx) {
 
     const kw = norm(profileName);
 
-    // "전용 연결" 아코디언이 접혀있으면 먼저 펼침
     const hasConnLabel = () =>
       Array.from(document.querySelectorAll("*")).some(
         (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "연결 프로필"
@@ -324,7 +323,6 @@ export function setup(ctx) {
       }
     }
 
-    // 페이지 내 <select> 전체에서 해당 연결 프로필 이름(예: gemini 3 flash / gemini 3.7 flash) 직접 스캔
     const selects = Array.from(document.querySelectorAll("select")).filter(
       (s) => !s.closest("#spindle-ps-overlay")
     );
@@ -337,7 +335,6 @@ export function setup(ctx) {
       }
     }
 
-    // 폴백: 커스텀 드롭다운 버튼 클릭 후 메뉴 선택
     const lbl = Array.from(document.querySelectorAll("*")).find(
       (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "연결 프로필"
     );
@@ -384,7 +381,6 @@ export function setup(ctx) {
       const profiles = (await ctx.connections?.list()) || [];
       const status = [];
 
-      // 1. 대화 모델 전환 (공식 Spindle API)
       if (cfg.profileId) {
         const target = profiles.find((p) => p.id === cfg.profileId);
         if (target) {
@@ -397,7 +393,6 @@ export function setup(ctx) {
         }
       }
 
-      // 2. 프리셋 또는 요약 모델 전환
       const needModal = Boolean(cfg.presetName || cfg.summaryProfileId);
       let openedByUs = false;
 
@@ -444,7 +439,6 @@ export function setup(ctx) {
     }
   }
 
-  // 기존 상단 바 아이콘들과 어울리는 미니멀 라인 아이콘 버튼 스타일
   function injectStyles() {
     if (document.getElementById("spindle-ps-style")) return;
     const style = document.createElement("style");
@@ -576,7 +570,6 @@ export function setup(ctx) {
     document.head.appendChild(style);
   }
 
-  // Lucide 스타일 선형 아이콘으로 옆 유령/말풍선 버튼들과 톤앤매너 통일
   function updateTopButtonUI() {
     const btn = document.getElementById("spindle-ps-btn");
     if (!btn) return;
@@ -584,7 +577,6 @@ export function setup(ctx) {
     btn.className = isOn ? "mode-on" : "mode-off";
 
     if (isOn) {
-      // 사칭 O: 가면/스왑 활성화 라인 아이콘 + O 배지
       btn.innerHTML = `
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
@@ -595,7 +587,6 @@ export function setup(ctx) {
         <span class="sps-badge">O</span>
       `;
     } else {
-      // 사칭 X: 단일 유저 라인 아이콘 + X 배지
       btn.innerHTML = `
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/>
@@ -778,7 +769,7 @@ export function setup(ctx) {
     }
   }
 
-  // 대화창 메인 헤더(유령·말풍선·목록 아이콘 행)에만 고정 삽입하고 설정 서랍에는 절대 삽입하지 않음
+  // 상단 우측 svg 아이콘을 기준으로 유령 아이콘 바로 왼쪽에 삽입
   function injectHeaderButton() {
     injectStyles();
     void checkAutoCharacterSwitch();
@@ -787,35 +778,39 @@ export function setup(ctx) {
     if (existing && document.body.contains(existing)) return;
     if (existing) existing.remove();
 
-    // 설정 서랍이 열려 있을 때는 메인 채팅 헤더가 가려지므로 삽입 대기
+    // 설정 서랍이 열려 있을 때는 대기
     if (isSettingsDrawerOpen()) return;
 
-    // 메인 채팅방 상단 우측 액션 아이콘들(유령, 말풍선 등) 탐색
-    const headerButtons = Array.from(document.querySelectorAll("header button, nav button, div > button")).filter((btn) => {
-      if (btn.closest("#spindle-ps-btn, #spindle-ps-overlay, textarea")) return false;
-      if (btn.closest("article, [data-message-id], [class*='message' i]")) return false;
-      // 설정 서랍 탭 바(아래에 '프로필/추론/프리셋' 글자가 있는 버튼) 제외
-      if (/프로필|추론|프리셋|연결|탐색기|기억|자료|제작|구성|요약/.test(btn.textContent || "")) return false;
-      const svg = btn.querySelector("svg");
-      if (!svg) return false;
-      const r = btn.getBoundingClientRect();
+    const topSvgs = Array.from(document.querySelectorAll("svg")).filter((svg) => {
+      if (svg.closest("#spindle-ps-btn, #spindle-lumitalk-btn, #spindle-ps-overlay, textarea")) return false;
+      if (svg.closest("article, [data-message-id], [class*='message' i]")) return false;
+      const r = svg.getBoundingClientRect();
       return (
-        r.width >= 20 &&
-        r.width <= 46 &&
-        r.height >= 20 &&
-        r.height <= 46 &&
+        r.width >= 12 &&
+        r.width <= 32 &&
+        r.height >= 12 &&
+        r.height <= 32 &&
         r.top >= 2 &&
-        r.top <= 52 &&
-        r.left >= window.innerWidth * 0.48
+        r.top <= 56 &&
+        r.left >= window.innerWidth * 0.42
       );
     });
+    if (topSvgs.length < 2) return;
 
-    if (headerButtons.length < 2) return;
+    topSvgs.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+    const firstSvg = topSvgs[0];
+    let iconBox = firstSvg;
+    while (iconBox.parentElement) {
+      const pr = iconBox.parentElement.getBoundingClientRect();
+      if (pr.width > 0 && pr.width <= 56 && pr.height > 0 && pr.height <= 56) {
+        iconBox = iconBox.parentElement;
+      } else {
+        break;
+      }
+    }
 
-    headerButtons.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-    const leftmostActionBtn = headerButtons[0];
-    const parent = leftmostActionBtn.parentElement;
-    if (!parent || parent.getBoundingClientRect().height > 64) return;
+    const parent = iconBox.parentElement;
+    if (!parent || parent.getBoundingClientRect().height > 72) return;
 
     const btn = document.createElement("button");
     btn.id = "spindle-ps-btn";
@@ -848,7 +843,7 @@ export function setup(ctx) {
       void applyMode(next);
     });
 
-    parent.insertBefore(btn, leftmostActionBtn);
+    parent.insertBefore(btn, iconBox);
     updateTopButtonUI();
   }
 
