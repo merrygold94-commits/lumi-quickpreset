@@ -97,6 +97,19 @@ export function setup(ctx) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const norm = (s) => (s || "").replace(/\s+/g, "").toLowerCase();
 
+  function setReactSelectValue(sel, value) {
+    if (!sel) return false;
+    const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value")?.set;
+    if (nativeSetter) {
+      nativeSetter.call(sel, value);
+    } else {
+      sel.value = value;
+    }
+    sel.dispatchEvent(new Event("input", { bubbles: true }));
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+
   function triggerReactClick(el) {
     if (!el) return false;
     let cur = el;
@@ -183,7 +196,6 @@ export function setup(ctx) {
     return false;
   }
 
-  // 상단 가로 스크롤 탭 바("프리셋", "요약") 클릭 + 스크롤 컨테이너 보정
   async function clickSettingsTopTab(tabLabel) {
     const allLeaves = Array.from(document.querySelectorAll("*")).filter((el) => {
       if (el.closest("#spindle-ps-overlay")) return false;
@@ -194,8 +206,7 @@ export function setup(ctx) {
     for (const leaf of allLeaves) {
       const btn = leaf.closest("button, [role='tab'], [role='button']") || leaf;
       const r = btn.getBoundingClientRect();
-      if (r.top >= 0 && r.top <= 125) {
-        // 가로 스크롤 부모 컨테이너를 찾아 해당 탭이 화면에 보이도록 스크롤
+      if (r.top >= 0 && r.top <= 135) {
         let p = btn.parentElement;
         while (p && p !== document.body) {
           if (p.scrollWidth > p.clientWidth) {
@@ -206,14 +217,13 @@ export function setup(ctx) {
         }
         await sleep(80);
         triggerReactClick(btn);
-        await sleep(320);
+        await sleep(340);
         return true;
       }
     }
     return false;
   }
 
-  // 드롭다운을 연 뒤 새로 렌더링된 선택지에서 키워드 매칭 항목 클릭
   async function pickFromOpenedMenu(keyword, beforeNodes, triggerEl) {
     const kw = norm(keyword);
     if (!kw) return false;
@@ -226,25 +236,20 @@ export function setup(ctx) {
       for (const sel of selects) {
         const opt = Array.from(sel.options).find((o) => norm(o.text).includes(kw));
         if (opt) {
-          sel.value = opt.value;
-          const propKey = Object.keys(sel).find((k) => k.startsWith("__reactProps$"));
-          if (propKey && typeof sel[propKey]?.onChange === "function") {
-            sel[propKey].onChange({ target: sel, currentTarget: sel });
-          }
-          sel.dispatchEvent(new Event("change", { bubbles: true }));
+          setReactSelectValue(sel, opt.value);
           await sleep(220);
           return true;
         }
       }
 
-      // 2) 드롭다운 클릭 이후 새로 나타난 DOM 요소 우선 검색
+      // 2) 새로 렌더링된 팝업 아이템 확인
       const allElems = Array.from(document.querySelectorAll("*")).filter((el) => {
         if (el.closest("#spindle-ps-overlay")) return false;
         if (triggerEl && (el === triggerEl || triggerEl.contains(el))) return false;
         const r = el.getBoundingClientRect();
-        if (r.width < 40 || r.height < 14) return false;
+        if (r.width < 30 || r.height < 14) return false;
         const txt = norm(el.innerText || el.textContent || "");
-        return txt.includes(kw) && txt.length <= kw.length + 40;
+        return txt.includes(kw) && txt.length <= kw.length + 45;
       });
 
       const newlyRendered = allElems.filter((el) => !beforeNodes.has(el));
@@ -252,7 +257,6 @@ export function setup(ctx) {
 
       if (candidates.length > 0) {
         candidates.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
-        // 커스텀 메뉴 항목은 div일 수도 있으므로 React onClick을 가진 조상까지 함께 탐색
         const leaf = candidates[0];
         let clickTarget = leaf;
         let cur = leaf;
@@ -274,73 +278,80 @@ export function setup(ctx) {
     return false;
   }
 
-  // 1) Loom 프리셋 전환 ("프리셋" 탭 -> "Loom" 아래 프리셋 드롭다운 박스 클릭 -> 프리셋 선택)
+  // 1) Loom 프리셋 전환 (좌표 제한 없이 전체 DOM에서 <select> 및 "(블록 N개)" 트리거 스캔)
   async function switchLoomPreset(presetName) {
     if (!presetName || !presetName.trim()) return null;
     const tabOk = await clickSettingsTopTab("프리셋");
     if (!tabOk) return false;
 
-    // "Loom" 헤더가 나타날 때까지 대기
-    let loomHeader = null;
-    for (let i = 0; i < 8; i++) {
-      loomHeader = Array.from(document.querySelectorAll("*")).find(
-        (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "Loom"
-      );
-      if (loomHeader) break;
-      await sleep(110);
+    const kw = norm(presetName);
+
+    // 1단계: 페이지 내 모든 <select>에서 옵션 검색
+    const selects = Array.from(document.querySelectorAll("select")).filter(
+      (s) => !s.closest("#spindle-ps-overlay")
+    );
+    for (const sel of selects) {
+      const opt = Array.from(sel.options).find((o) => norm(o.text).includes(kw));
+      if (opt) {
+        setReactSelectValue(sel, opt.value);
+        await sleep(250);
+        return true;
+      }
     }
-    if (!loomHeader) return false;
 
-    const loomRect = loomHeader.getBoundingClientRect();
-
-    // Loom 헤더 바로 아래(loomRect.bottom ~ +90px)에 위치한 프리셋 선택 박스 찾기 (button이든 div든 모두 탐색)
-    const boxCandidates = Array.from(document.querySelectorAll("button, [role='combobox'], [role='button'], div")).filter((el) => {
+    // 2단계: "(블록 N개)" 텍스트를 포함한 요소를 좌표 제한 없이 전체 탐색
+    const blockLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
       if (el.closest("#spindle-ps-overlay")) return false;
-      if (el === loomHeader || el.contains(loomHeader)) return false;
+      if (el.children.length > 1) return false;
       const r = el.getBoundingClientRect();
-      return (
-        r.width >= 150 &&
-        r.width <= window.innerWidth * 0.85 &&
-        r.height >= 34 &&
-        r.height <= 68 &&
-        r.top >= loomRect.bottom &&
-        r.top <= loomRect.bottom + 85
-      );
+      if (r.width <= 0 || r.height <= 0) return false;
+      return /\(블록\s*\d+개\)/.test(el.textContent || "");
     });
 
-    if (boxCandidates.length === 0) return false;
-    // "(블록" 텍스트가 있는 박스를 최우선, 없으면 가장 위쪽 박스 선택
-    boxCandidates.sort((a, b) => {
-      const aHas = /블록|\(/.test(a.textContent || "") ? 0 : 1;
-      const bHas = /블록|\(/.test(b.textContent || "") ? 0 : 1;
-      if (aHas !== bHas) return aHas - bHas;
-      return a.getBoundingClientRect().top - b.getBoundingClientRect().top;
-    });
+    if (!blockLeaf) return false;
 
-    // React onClick 핸들러가 붙어있는 실제 트리거 컨테이너 찾기
-    let trigger = boxCandidates[0];
-    let cur = trigger;
+    // 이미 해당 프리셋이 선택된 상태면 성공 처리
+    if (norm(blockLeaf.textContent || "").includes(kw)) {
+      return true;
+    }
+
+    // 위로 올라가며 React 핸들러 또는 button/combobox 역할을 가진 실제 드롭다운 박스 찾기
+    let trigger = blockLeaf;
+    let cur = blockLeaf;
     while (cur && cur !== document.body) {
       const pk = Object.keys(cur).find((k) => k.startsWith("__reactProps$"));
-      if (pk && (typeof cur[pk]?.onClick === "function" || typeof cur[pk]?.onPointerDown === "function")) {
+      const hasHandler = pk && (
+        typeof cur[pk]?.onClick === "function" ||
+        typeof cur[pk]?.onPointerDown === "function" ||
+        typeof cur[pk]?.onMouseDown === "function"
+      );
+      if (
+        hasHandler ||
+        cur.tagName === "BUTTON" ||
+        cur.getAttribute("role") === "combobox" ||
+        cur.hasAttribute("aria-haspopup")
+      ) {
         trigger = cur;
         break;
       }
       cur = cur.parentElement;
     }
 
-    // 이미 원하는 프리셋이 선택되어 있으면 패스
-    if (norm(trigger.innerText || trigger.textContent).includes(norm(presetName))) {
-      return true;
-    }
-
     const beforeNodes = new Set(document.querySelectorAll("*"));
     triggerReactClick(trigger);
-    await sleep(280);
+    await sleep(300);
+
+    // 키보드 화살표/Enter 방식 폴백도 함께 시도
+    if (document.querySelectorAll("*").length === beforeNodes.size) {
+      trigger.focus?.();
+      trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+      await sleep(250);
+    }
+
     return await pickFromOpenedMenu(presetName, beforeNodes, trigger);
   }
 
-  // 2) 요약 전용 연결 모델 전환 ("요약" 탭 -> "전용 연결" 열기 -> "연결 프로필" 아래 드롭다운 선택)
+  // 2) 요약 전용 연결 모델 전환
   async function switchSummaryProfile(profileName) {
     if (!profileName || !profileName.trim()) return null;
     const tabOk = await clickSettingsTopTab("요약");
@@ -392,6 +403,15 @@ export function setup(ctx) {
     if (triggerCandidates.length === 0) return false;
     triggerCandidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
     const trigger = triggerCandidates[0];
+
+    if (trigger.tagName === "SELECT") {
+      const opt = Array.from(trigger.options).find((o) => norm(o.text).includes(norm(profileName)));
+      if (opt) {
+        setReactSelectValue(trigger, opt.value);
+        await sleep(220);
+        return true;
+      }
+    }
 
     if (norm(trigger.innerText || trigger.textContent).includes(norm(profileName))) {
       return true;
