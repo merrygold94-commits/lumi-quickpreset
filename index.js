@@ -167,18 +167,21 @@ export function setup(ctx) {
     }
   }
 
-  async function ensureSettingsModalOpen() {
-    const isAlreadyOpen = () =>
-      Boolean(
-        Array.from(document.querySelectorAll("*")).find((el) => {
-          if (el.closest("#spindle-ps-overlay")) return false;
-          if (el.children.length > 0) return false;
-          const t = (el.textContent || "").trim();
-          return t === "Weaver" || t === "Council";
-        })
-      );
+  function isSettingsDrawerOpen() {
+    return Boolean(
+      Array.from(document.querySelectorAll("*")).find((el) => {
+        if (el.closest("#spindle-ps-overlay")) return false;
+        if (el.children.length > 0) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const t = (el.textContent || "").trim();
+        return t === "Weaver" || t === "Council";
+      })
+    );
+  }
 
-    if (isAlreadyOpen()) return false;
+  async function ensureSettingsModalOpen() {
+    if (isSettingsDrawerOpen()) return false;
 
     const topButtons = Array.from(document.querySelectorAll("button, [role='button']")).filter((btn) => {
       if (btn.closest("#spindle-ps-btn, #spindle-ps-overlay")) return false;
@@ -190,7 +193,7 @@ export function setup(ctx) {
       triggerReactClick(topButtons[topButtons.length - 1]);
       for (let i = 0; i < 12; i++) {
         await sleep(100);
-        if (isAlreadyOpen()) return true;
+        if (isSettingsDrawerOpen()) return true;
       }
     }
     return false;
@@ -229,7 +232,6 @@ export function setup(ctx) {
     if (!kw) return false;
 
     for (let attempt = 0; attempt < 9; attempt++) {
-      // 1) 네이티브 <select> 확인
       const selects = Array.from(document.querySelectorAll("select")).filter(
         (s) => !s.closest("#spindle-ps-overlay")
       );
@@ -242,7 +244,6 @@ export function setup(ctx) {
         }
       }
 
-      // 2) 새로 렌더링된 팝업 아이템 확인
       const allElems = Array.from(document.querySelectorAll("*")).filter((el) => {
         if (el.closest("#spindle-ps-overlay")) return false;
         if (triggerEl && (el === triggerEl || triggerEl.contains(el))) return false;
@@ -278,15 +279,52 @@ export function setup(ctx) {
     return false;
   }
 
-  // 1) Loom 프리셋 전환 (좌표 제한 없이 전체 DOM에서 <select> 및 "(블록 N개)" 트리거 스캔)
+  // 1) Loom 프리셋 전환 (검증 완료된 <select> 직접 스캔)
   async function switchLoomPreset(presetName) {
     if (!presetName || !presetName.trim()) return null;
     const tabOk = await clickSettingsTopTab("프리셋");
     if (!tabOk) return false;
 
     const kw = norm(presetName);
+    const selects = Array.from(document.querySelectorAll("select")).filter(
+      (s) => !s.closest("#spindle-ps-overlay")
+    );
+    for (const sel of selects) {
+      const opt = Array.from(sel.options).find((o) => norm(o.text).includes(kw));
+      if (opt) {
+        setReactSelectValue(sel, opt.value);
+        await sleep(250);
+        return true;
+      }
+    }
+    return false;
+  }
 
-    // 1단계: 페이지 내 모든 <select>에서 옵션 검색
+  // 2) 요약 전용 연결 프로필 전환 (<select> 직접 스캔 우선 적용)
+  async function switchSummaryProfile(profileName) {
+    if (!profileName || !profileName.trim()) return null;
+    const tabOk = await clickSettingsTopTab("요약");
+    if (!tabOk) return false;
+
+    const kw = norm(profileName);
+
+    // "전용 연결" 아코디언이 접혀있으면 먼저 펼침
+    const hasConnLabel = () =>
+      Array.from(document.querySelectorAll("*")).some(
+        (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "연결 프로필"
+      );
+
+    if (!hasConnLabel()) {
+      const dedicatedLeaf = Array.from(document.querySelectorAll("*")).find(
+        (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "전용 연결"
+      );
+      if (dedicatedLeaf) {
+        triggerReactClick(dedicatedLeaf.closest("button, [role='button']") || dedicatedLeaf);
+        await sleep(320);
+      }
+    }
+
+    // 페이지 내 <select> 전체에서 해당 연결 프로필 이름(예: gemini 3 flash / gemini 3.7 flash) 직접 스캔
     const selects = Array.from(document.querySelectorAll("select")).filter(
       (s) => !s.closest("#spindle-ps-overlay")
     );
@@ -299,123 +337,28 @@ export function setup(ctx) {
       }
     }
 
-    // 2단계: "(블록 N개)" 텍스트를 포함한 요소를 좌표 제한 없이 전체 탐색
-    const blockLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
-      if (el.closest("#spindle-ps-overlay")) return false;
-      if (el.children.length > 1) return false;
-      const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) return false;
-      return /\(블록\s*\d+개\)/.test(el.textContent || "");
-    });
-
-    if (!blockLeaf) return false;
-
-    // 이미 해당 프리셋이 선택된 상태면 성공 처리
-    if (norm(blockLeaf.textContent || "").includes(kw)) {
-      return true;
-    }
-
-    // 위로 올라가며 React 핸들러 또는 button/combobox 역할을 가진 실제 드롭다운 박스 찾기
-    let trigger = blockLeaf;
-    let cur = blockLeaf;
-    while (cur && cur !== document.body) {
-      const pk = Object.keys(cur).find((k) => k.startsWith("__reactProps$"));
-      const hasHandler = pk && (
-        typeof cur[pk]?.onClick === "function" ||
-        typeof cur[pk]?.onPointerDown === "function" ||
-        typeof cur[pk]?.onMouseDown === "function"
-      );
-      if (
-        hasHandler ||
-        cur.tagName === "BUTTON" ||
-        cur.getAttribute("role") === "combobox" ||
-        cur.hasAttribute("aria-haspopup")
-      ) {
-        trigger = cur;
-        break;
-      }
-      cur = cur.parentElement;
-    }
-
-    const beforeNodes = new Set(document.querySelectorAll("*"));
-    triggerReactClick(trigger);
-    await sleep(300);
-
-    // 키보드 화살표/Enter 방식 폴백도 함께 시도
-    if (document.querySelectorAll("*").length === beforeNodes.size) {
-      trigger.focus?.();
-      trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
-      await sleep(250);
-    }
-
-    return await pickFromOpenedMenu(presetName, beforeNodes, trigger);
-  }
-
-  // 2) 요약 전용 연결 모델 전환
-  async function switchSummaryProfile(profileName) {
-    if (!profileName || !profileName.trim()) return null;
-    const tabOk = await clickSettingsTopTab("요약");
-    if (!tabOk) return false;
-
-    const findConnProfileLabel = () =>
-      Array.from(document.querySelectorAll("*")).find((el) => {
-        if (el.closest("#spindle-ps-overlay")) return false;
-        if (el.children.length > 0) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && (el.textContent || "").trim() === "연결 프로필";
-      });
-
-    let lbl = findConnProfileLabel();
-    if (!lbl) {
-      const dedicatedLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
-        if (el.closest("#spindle-ps-overlay")) return false;
-        if (el.children.length > 0) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && (el.textContent || "").trim() === "전용 연결";
-      });
-      if (dedicatedLeaf) {
-        triggerReactClick(dedicatedLeaf.closest("button, [role='button']") || dedicatedLeaf);
-        await sleep(300);
-        lbl = findConnProfileLabel();
-      }
-    }
-
+    // 폴백: 커스텀 드롭다운 버튼 클릭 후 메뉴 선택
+    const lbl = Array.from(document.querySelectorAll("*")).find(
+      (el) => !el.closest("#spindle-ps-overlay") && el.children.length === 0 && (el.textContent || "").trim() === "연결 프로필"
+    );
     if (!lbl) return false;
+
     lbl.scrollIntoView?.({ block: "center", inline: "nearest" });
     await sleep(120);
-
     const lblRect = lbl.getBoundingClientRect();
+
     const triggerCandidates = Array.from(
-      document.querySelectorAll("button, [role='combobox'], [role='button'], [aria-haspopup], select, div")
+      document.querySelectorAll("button, [role='combobox'], [role='button'], [aria-haspopup], div")
     ).filter((el) => {
       if (el.closest("#spindle-ps-overlay")) return false;
       if (el === lbl || el.contains(lbl)) return false;
       const r = el.getBoundingClientRect();
-      return (
-        r.width >= 160 &&
-        r.height >= 34 &&
-        r.height <= 95 &&
-        r.top >= lblRect.bottom - 2 &&
-        r.top <= lblRect.bottom + 90
-      );
+      return r.width >= 150 && r.height >= 34 && r.height <= 95 && r.top >= lblRect.bottom - 4 && r.top <= lblRect.bottom + 95;
     });
 
     if (triggerCandidates.length === 0) return false;
     triggerCandidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
     const trigger = triggerCandidates[0];
-
-    if (trigger.tagName === "SELECT") {
-      const opt = Array.from(trigger.options).find((o) => norm(o.text).includes(norm(profileName)));
-      if (opt) {
-        setReactSelectValue(trigger, opt.value);
-        await sleep(220);
-        return true;
-      }
-    }
-
-    if (norm(trigger.innerText || trigger.textContent).includes(norm(profileName))) {
-      return true;
-    }
 
     const beforeNodes = new Set(document.querySelectorAll("*"));
     triggerReactClick(trigger);
@@ -501,35 +444,48 @@ export function setup(ctx) {
     }
   }
 
+  // 기존 상단 바 아이콘들과 어울리는 미니멀 라인 아이콘 버튼 스타일
   function injectStyles() {
     if (document.getElementById("spindle-ps-style")) return;
     const style = document.createElement("style");
     style.id = "spindle-ps-style";
     style.textContent = `
       #spindle-ps-btn {
-        border-radius: 999px;
-        height: 28px;
-        padding: 0 9px;
+        width: 30px;
+        height: 30px;
+        border-radius: 8px;
+        padding: 0;
         margin-right: 4px;
         display: inline-flex;
         align-items: center;
-        gap: 4px;
-        font-size: 11px;
-        font-weight: 700;
+        justify-content: center;
+        position: relative;
         cursor: pointer;
         flex-shrink: 0;
-        transition: all 0.15s ease;
+        background: transparent;
+        border: 1px solid transparent;
+        transition: all 0.16s ease;
         touch-action: manipulation;
       }
       #spindle-ps-btn.mode-off {
-        background: rgba(255, 255, 255, 0.06);
-        border: 1px solid rgba(255, 255, 255, 0.15);
-        color: #d1d5db;
+        color: #9ca3af;
+      }
+      #spindle-ps-btn.mode-off:active {
+        background: rgba(255, 255, 255, 0.08);
       }
       #spindle-ps-btn.mode-on {
-        background: rgba(139, 92, 246, 0.28);
-        border: 1px solid #8b5cf6;
-        color: #ddd6fe;
+        color: #c4b5fd;
+        background: rgba(139, 92, 246, 0.16);
+        border-color: rgba(139, 92, 246, 0.35);
+      }
+      #spindle-ps-btn .sps-badge {
+        position: absolute;
+        bottom: 2px;
+        right: 2px;
+        font-size: 8px;
+        font-weight: 800;
+        line-height: 1;
+        letter-spacing: -0.3px;
       }
       #spindle-ps-overlay {
         position: fixed !important;
@@ -620,12 +576,34 @@ export function setup(ctx) {
     document.head.appendChild(style);
   }
 
+  // Lucide 스타일 선형 아이콘으로 옆 유령/말풍선 버튼들과 톤앤매너 통일
   function updateTopButtonUI() {
     const btn = document.getElementById("spindle-ps-btn");
     if (!btn) return;
-    const mode = getActiveMode();
-    btn.className = mode === "on" ? "mode-on" : "mode-off";
-    btn.innerHTML = mode === "on" ? `🎭 사칭O` : `👤 사칭X`;
+    const isOn = getActiveMode() === "on";
+    btn.className = isOn ? "mode-on" : "mode-off";
+
+    if (isOn) {
+      // 사칭 O: 가면/스왑 활성화 라인 아이콘 + O 배지
+      btn.innerHTML = `
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+          <circle cx="9" cy="7" r="4"/>
+          <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
+          <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+        </svg>
+        <span class="sps-badge">O</span>
+      `;
+    } else {
+      // 사칭 X: 단일 유저 라인 아이콘 + X 배지
+      btn.innerHTML = `
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/>
+          <circle cx="12" cy="7" r="4"/>
+        </svg>
+        <span class="sps-badge">X</span>
+      `;
+    }
   }
 
   function ensureModal() {
@@ -635,17 +613,17 @@ export function setup(ctx) {
     overlay.innerHTML = `
       <div id="spindle-ps-modal">
         <div style="display:flex; justify-content:space-between; align-items:center;">
-          <span style="font-size:16px; font-weight:700;">🎭 사칭 O / X 일괄 스왑</span>
+          <span style="font-size:16px; font-weight:700;">사칭 O / X 일괄 스왑</span>
           <button type="button" id="sps-close-btn" style="background:transparent; border:none; color:#9ca3af; font-size:20px; cursor:pointer;">✕</button>
         </div>
 
         <div style="font-size:12px; color:#9ca3af; line-height:1.45;">
-          상단 <b>[👤 사칭X / 🎭 사칭O]</b> 버튼을 <b>짧게 터치하면 즉시 전환</b>되고, <b>길게 누르면</b> 이 설정창이 열립니다.
+          대화창 상단 아이콘을 <b>짧게 터치하면 즉시 전환</b>되고, <b>길게 누르면</b> 이 설정창이 열립니다.
         </div>
 
         <div class="sps-box">
           <div style="display:flex; justify-content:space-between; align-items:center;">
-            <span style="font-weight:700; font-size:13.5px; color:#e5e7eb;">👤 사칭 X (일반 모드)</span>
+            <span style="font-weight:700; font-size:13.5px; color:#e5e7eb;">사칭 X (일반 모드)</span>
             <button type="button" class="sps-apply-btn" id="sps-run-off">적용</button>
           </div>
           <span class="sps-lbl">대화 모델 프로필</span>
@@ -658,7 +636,7 @@ export function setup(ctx) {
 
         <div class="sps-box" style="border-color: rgba(139,92,246,0.35);">
           <div style="display:flex; justify-content:space-between; align-items:center;">
-            <span style="font-weight:700; font-size:13.5px; color:#c4b5fd;">🎭 사칭 O (유저사칭 모드)</span>
+            <span style="font-weight:700; font-size:13.5px; color:#c4b5fd;">사칭 O (유저사칭 모드)</span>
             <button type="button" class="sps-apply-btn" id="sps-run-on">적용</button>
           </div>
           <span class="sps-lbl">대화 모델 프로필</span>
@@ -670,7 +648,7 @@ export function setup(ctx) {
         </div>
 
         <button type="button" class="sps-apply-btn" id="sps-save-all" style="width:100%; padding:10px; font-size:13px;">
-          💾 설정 저장하기
+          설정 저장하기
         </button>
 
         <div class="sps-box">
@@ -723,7 +701,7 @@ export function setup(ctx) {
       const box = overlay.querySelector("#sps-char-chips");
       const chars = loadAutoChars();
       if (chars.length === 0) {
-        box.innerHTML = `<span style="font-size:11.5px; color:#6b7280;">등록된 캐릭터 없음 (상단 버튼 터치로 수동 스왑 가능)</span>`;
+        box.innerHTML = `<span style="font-size:11.5px; color:#6b7280;">등록된 캐릭터 없음 (상단 아이콘 터치로 수동 스왑 가능)</span>`;
         return;
       }
       box.innerHTML = "";
@@ -750,7 +728,7 @@ export function setup(ctx) {
         list.push({ id: charId, name: charName || charId.slice(0, 8) });
         saveAutoChars(list);
         renderChips();
-        showToast(`🎭 [${charName || "현재 캐릭터"}] 자동 전환 목록에 추가됨`);
+        showToast(`[${charName || "현재 캐릭터"}] 자동 전환 목록에 추가됨`);
       }
     });
 
@@ -800,34 +778,44 @@ export function setup(ctx) {
     }
   }
 
+  // 대화창 메인 헤더(유령·말풍선·목록 아이콘 행)에만 고정 삽입하고 설정 서랍에는 절대 삽입하지 않음
   function injectHeaderButton() {
     injectStyles();
     void checkAutoCharacterSwitch();
 
-    if (document.getElementById("spindle-ps-btn")) return;
+    const existing = document.getElementById("spindle-ps-btn");
+    if (existing && document.body.contains(existing)) return;
+    if (existing) existing.remove();
 
-    const topSvgs = Array.from(document.querySelectorAll("svg")).filter((svg) => {
-      if (svg.closest("#spindle-ps-btn, #spindle-lumitalk-btn, textarea")) return false;
-      if (svg.closest("article, [data-message-id], [class*='message' i]")) return false;
-      const r = svg.getBoundingClientRect();
-      return r.width >= 12 && r.width <= 32 && r.height >= 12 && r.height <= 32 && r.top >= 2 && r.top <= 56 && r.left >= window.innerWidth * 0.42;
+    // 설정 서랍이 열려 있을 때는 메인 채팅 헤더가 가려지므로 삽입 대기
+    if (isSettingsDrawerOpen()) return;
+
+    // 메인 채팅방 상단 우측 액션 아이콘들(유령, 말풍선 등) 탐색
+    const headerButtons = Array.from(document.querySelectorAll("header button, nav button, div > button")).filter((btn) => {
+      if (btn.closest("#spindle-ps-btn, #spindle-ps-overlay, textarea")) return false;
+      if (btn.closest("article, [data-message-id], [class*='message' i]")) return false;
+      // 설정 서랍 탭 바(아래에 '프로필/추론/프리셋' 글자가 있는 버튼) 제외
+      if (/프로필|추론|프리셋|연결|탐색기|기억|자료|제작|구성|요약/.test(btn.textContent || "")) return false;
+      const svg = btn.querySelector("svg");
+      if (!svg) return false;
+      const r = btn.getBoundingClientRect();
+      return (
+        r.width >= 20 &&
+        r.width <= 46 &&
+        r.height >= 20 &&
+        r.height <= 46 &&
+        r.top >= 2 &&
+        r.top <= 52 &&
+        r.left >= window.innerWidth * 0.48
+      );
     });
-    if (topSvgs.length < 2) return;
 
-    topSvgs.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-    const firstSvg = topSvgs[0];
-    let iconBox = firstSvg;
-    while (iconBox.parentElement) {
-      const pr = iconBox.parentElement.getBoundingClientRect();
-      if (pr.width > 0 && pr.width <= 56 && pr.height > 0 && pr.height <= 56) {
-        iconBox = iconBox.parentElement;
-      } else {
-        break;
-      }
-    }
+    if (headerButtons.length < 2) return;
 
-    const parent = iconBox.parentElement;
-    if (!parent || parent.getBoundingClientRect().height > 72) return;
+    headerButtons.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+    const leftmostActionBtn = headerButtons[0];
+    const parent = leftmostActionBtn.parentElement;
+    if (!parent || parent.getBoundingClientRect().height > 64) return;
 
     const btn = document.createElement("button");
     btn.id = "spindle-ps-btn";
@@ -860,7 +848,7 @@ export function setup(ctx) {
       void applyMode(next);
     });
 
-    parent.insertBefore(btn, iconBox);
+    parent.insertBefore(btn, leftmostActionBtn);
     updateTopButtonUI();
   }
 
