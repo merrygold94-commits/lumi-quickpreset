@@ -6,11 +6,13 @@ export function setup(ctx) {
   }
 
   const STORAGE_KEY = "spindle_impersonation_full_v3";
+  const MODEL_MAP_KEY = "spindle_model_preset_map_v1";
   const ACTIVE_MODE_KEY = "spindle_impersonation_active_v3";
   const AUTO_CHARS_KEY = "spindle_impersonation_chars_v3";
 
   let isApplying = false;
   let lastAutoCharId = "";
+  let lastObservedProfileId = "";
 
   const DEFAULT_MODES = {
     off: {
@@ -38,6 +40,21 @@ export function setup(ctx) {
   function saveModes(modes) {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(modes));
+    } catch (_) {}
+  }
+
+  function loadModelMap() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(MODEL_MAP_KEY) || "{}");
+      return saved && typeof saved === "object" ? saved : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function saveModelMap(map) {
+    try {
+      localStorage.setItem(MODEL_MAP_KEY, JSON.stringify(map));
     } catch (_) {}
   }
 
@@ -143,14 +160,12 @@ export function setup(ctx) {
     return el;
   }
 
-  // 안드로이드 WebView 실제 TouchEvent + PointerEvent + React Props 동시 실행
   function triggerNativeTap(el) {
     if (!el) return false;
     const rect = el.getBoundingClientRect();
     const cx = Math.max(1, rect.left + rect.width / 2);
     const cy = Math.max(1, rect.top + rect.height / 2);
 
-    // 1) React 내부 핸들러 직접 호출 (상위 래퍼까지 탐색)
     let cur = el;
     let invoked = false;
     while (cur && cur !== document.body) {
@@ -186,7 +201,6 @@ export function setup(ctx) {
       cur = cur.parentElement;
     }
 
-    // 2) 브라우저 표준 TouchEvent (안드로이드 WebView 터치 리스너 대응)
     try {
       if (typeof Touch === "function" && typeof TouchEvent === "function") {
         const touchObj = new Touch({
@@ -220,7 +234,6 @@ export function setup(ctx) {
       }
     } catch (_) {}
 
-    // 3) Pointer + Mouse + click 이벤트
     try {
       const common = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 };
       el.dispatchEvent(new PointerEvent("pointerdown", { ...common, pointerId: 1, pointerType: "touch", isPrimary: true }));
@@ -367,13 +380,15 @@ export function setup(ctx) {
     return false;
   }
 
-  // 1) Loom 프리셋 전환
+  // 1) Loom 프리셋 전환 (<select> 우선 + 커스텀 드롭다운 폴백 완전 복원)
   async function switchLoomPreset(presetName) {
     if (!presetName || !presetName.trim()) return null;
     const tabOk = await clickSettingsTopTab("프리셋");
     if (!tabOk) return false;
 
     const kw = norm(presetName);
+
+    // 1순위: <select> 전체 스캔
     const selects = Array.from(document.querySelectorAll("select")).filter(
       (s) => !s.closest("#spindle-ps-overlay")
     );
@@ -385,7 +400,42 @@ export function setup(ctx) {
         return true;
       }
     }
-    return false;
+
+    // 2순위: "(블록 N개)" 텍스트를 포함한 커스텀 드롭다운 버튼 클릭 후 팝업 선택
+    const blockLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
+      if (el.closest("#spindle-ps-overlay")) return false;
+      if (el.children.length > 1) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      return /\(블록\s*\d+개\)/.test(el.textContent || "");
+    });
+
+    if (!blockLeaf) return false;
+    if (norm(blockLeaf.textContent || "").includes(kw)) return true;
+
+    const trigger = findClickableWrapper(blockLeaf);
+    if (!trigger) return false;
+
+    const beforeNodes = new Set(document.querySelectorAll("*"));
+    triggerNativeTap(trigger);
+    await sleep(280);
+
+    if (document.querySelectorAll("*").length === beforeNodes.size) {
+      const innerSvg = trigger.querySelector("svg") || blockLeaf;
+      triggerNativeTap(innerSvg);
+      await sleep(240);
+    }
+
+    if (document.querySelectorAll("*").length === beforeNodes.size) {
+      trigger.focus?.();
+      for (const key of ["Enter", " ", "ArrowDown"]) {
+        trigger.dispatchEvent(new KeyboardEvent("keydown", { key, code: key === " " ? "Space" : key, bubbles: true }));
+        await sleep(140);
+        if (document.querySelectorAll("*").length > beforeNodes.size) break;
+      }
+    }
+
+    return await pickProfileFromOpenedSheet([presetName], beforeNodes, trigger);
   }
 
   // 2) 요약 전용 연결 프로필 전환
@@ -432,7 +482,6 @@ export function setup(ctx) {
     await sleep(140);
     const lblRect = lbl.getBoundingClientRect();
 
-    // "연결 프로필" 바로 아래의 모든 후보(카드 컨테이너, 안쪽 텍스트, 우측 ∨ 화살표 svg) 수집
     const underElements = Array.from(document.querySelectorAll("*")).filter((el) => {
       if (el.closest("#spindle-ps-overlay")) return false;
       if (el === lbl || el.contains(lbl)) return false;
@@ -451,19 +500,15 @@ export function setup(ctx) {
     const trigger = findClickableWrapper(underElements[0]);
     if (!trigger) return { ok: false, reason: "래퍼미발견" };
 
-    // 이미 원하는 요약 모델이면 바로 성공 처리
     const curTxt = norm(trigger.innerText || trigger.textContent || "");
     if (curTxt.includes(kw)) {
       return { ok: true };
     }
 
     const beforeNodes = new Set(document.querySelectorAll("*"));
-
-    // 1차 시도: 래퍼 컨테이너에 Touch + Pointer + React 핸들러 발사
     triggerNativeTap(trigger);
     await sleep(280);
 
-    // 2차 시도: 카드 내부 우측 ∨ 화살표 아이콘(svg) 또는 내부 텍스트에 직접 탭
     if (document.querySelectorAll("*").length === beforeNodes.size) {
       const innerSvg = trigger.querySelector("svg:last-of-type") || underElements[0];
       if (innerSvg) {
@@ -472,7 +517,6 @@ export function setup(ctx) {
       }
     }
 
-    // 3차 시도: 키보드 Enter / Space / ArrowDown
     if (document.querySelectorAll("*").length === beforeNodes.size) {
       trigger.focus?.();
       for (const key of ["Enter", " ", "ArrowDown"]) {
@@ -483,13 +527,55 @@ export function setup(ctx) {
     }
 
     if (document.querySelectorAll("*").length === beforeNodes.size) {
-      return { ok: false, reason: `메뉴안열림(${trigger.tagName})` };
+      return { ok: false, reason: `메뉴안열림` };
     }
 
     const picked = await pickProfileFromOpenedSheet([profileName, profileModel], beforeNodes, trigger);
     return picked ? { ok: true } : { ok: false, reason: "항목미발견" };
   }
 
+  // 프리셋 + 요약 모델만 적용하는 공통 헬퍼
+  async function applyPresetAndSummary(label, presetName, summaryProfileId, profiles) {
+    const status = [];
+    const needModal = Boolean(presetName || summaryProfileId);
+    if (!needModal) return status;
+
+    const openedByUs = await ensureSettingsModalOpen();
+
+    if (presetName) {
+      const okPreset = await switchLoomPreset(presetName);
+      status.push(`프리셋:${okPreset ? presetName : "실패"}`);
+    }
+
+    if (summaryProfileId) {
+      const sumTarget = profiles.find((p) => p.id === summaryProfileId);
+      if (sumTarget) {
+        const res = await switchSummaryProfile(sumTarget.name, sumTarget.model);
+        status.push(`요약:${res.ok ? sumTarget.name : `실패(${res.reason})`}`);
+      }
+    }
+
+    if (openedByUs) {
+      const closeBtn = Array.from(document.querySelectorAll("button")).find((btn) => {
+        if (btn.closest("#spindle-ps-overlay")) return false;
+        const r = btn.getBoundingClientRect();
+        const txt = (btn.textContent || "").trim();
+        return (
+          r.width > 0 &&
+          r.top >= 80 &&
+          r.top <= 170 &&
+          r.left >= window.innerWidth * 0.8 &&
+          (txt === "✕" || txt === "×" || btn.querySelector("svg"))
+        );
+      });
+      if (closeBtn) triggerNativeTap(closeBtn);
+      else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    }
+
+    return status;
+  }
+
+  // 사칭 O/X 원클릭 스왑
   async function applyMode(modeKey) {
     const modes = loadModes();
     const cfg = modes[modeKey];
@@ -511,6 +597,7 @@ export function setup(ctx) {
       if (cfg.profileId) {
         const target = profiles.find((p) => p.id === cfg.profileId);
         if (target) {
+          lastObservedProfileId = target.id;
           if (typeof ctx.connections?.setActiveAcknowledged === "function") {
             await ctx.connections.setActiveAcknowledged(target.id);
           } else {
@@ -520,47 +607,46 @@ export function setup(ctx) {
         }
       }
 
-      const needModal = Boolean(cfg.presetName || cfg.summaryProfileId);
-      let openedByUs = false;
-
-      if (needModal) {
-        openedByUs = await ensureSettingsModalOpen();
-
-        if (cfg.presetName) {
-          const okPreset = await switchLoomPreset(cfg.presetName);
-          status.push(`프리셋:${okPreset ? cfg.presetName : "실패"}`);
-        }
-
-        if (cfg.summaryProfileId) {
-          const sumTarget = profiles.find((p) => p.id === cfg.summaryProfileId);
-          if (sumTarget) {
-            const res = await switchSummaryProfile(sumTarget.name, sumTarget.model);
-            status.push(`요약:${res.ok ? sumTarget.name : `실패(${res.reason})`}`);
-          }
-        }
-
-        if (openedByUs) {
-          const closeBtn = Array.from(document.querySelectorAll("button")).find((btn) => {
-            if (btn.closest("#spindle-ps-overlay")) return false;
-            const r = btn.getBoundingClientRect();
-            const txt = (btn.textContent || "").trim();
-            return (
-              r.width > 0 &&
-              r.top >= 80 &&
-              r.top <= 170 &&
-              r.left >= window.innerWidth * 0.8 &&
-              (txt === "✕" || txt === "×" || btn.querySelector("svg"))
-            );
-          });
-          if (closeBtn) triggerNativeTap(closeBtn);
-          else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
-        }
-      }
+      const subStatus = await applyPresetAndSummary(cfg.label, cfg.presetName, cfg.summaryProfileId, profiles);
+      status.push(...subStatus);
 
       setActiveMode(modeKey);
       showToast(`✅ [${cfg.label}] ${status.join(" · ")}`, 3800);
     } catch (err) {
       showToast(`❌ 전환 실패: ${err?.message || err}`);
+    } finally {
+      isApplying = false;
+    }
+  }
+
+  // 루미버스 기본 UI에서 대화 모델(연결 프로필)이 직접 변경되었을 때 감지하여 연동 프리셋+요약 적용
+  async function checkExternalConnectionChange() {
+    if (isApplying) return;
+    try {
+      const active = await ctx.connections?.getActive?.();
+      const curId = active?.id || "";
+      if (!curId) return;
+
+      if (!lastObservedProfileId) {
+        lastObservedProfileId = curId;
+        return;
+      }
+
+      if (curId === lastObservedProfileId) return;
+      lastObservedProfileId = curId;
+
+      const map = loadModelMap();
+      const rule = map[curId];
+      if (!rule || (!rule.presetName && !rule.summaryProfileId)) return;
+
+      isApplying = true;
+      const profiles = (await ctx.connections?.list()) || [];
+      const modelName = active?.name || "선택 모델";
+      showToast(`🔗 [${modelName}] 연동 프리셋·요약 적용 중...`, 2200);
+
+      const status = await applyPresetAndSummary(modelName, rule.presetName, rule.summaryProfileId, profiles);
+      showToast(`✅ [${modelName}] ${status.join(" · ")}`, 3600);
+    } catch (_) {
     } finally {
       isApplying = false;
     }
@@ -724,12 +810,12 @@ export function setup(ctx) {
     overlay.innerHTML = `
       <div id="spindle-ps-modal">
         <div style="display:flex; justify-content:space-between; align-items:center;">
-          <span style="font-size:16px; font-weight:700;">사칭 O / X 일괄 스왑</span>
+          <span style="font-size:16px; font-weight:700;">사칭 O/X & 모델별 연동 설정</span>
           <button type="button" id="sps-close-btn" style="background:transparent; border:none; color:#9ca3af; font-size:20px; cursor:pointer;">✕</button>
         </div>
 
         <div style="font-size:12px; color:#9ca3af; line-height:1.45;">
-          대화창 상단 아이콘을 <b>짧게 터치하면 즉시 전환</b>되고, <b>길게 누르면</b> 이 설정창이 열립니다.
+          상단 아이콘 <b>짧게 터치</b> 시 사칭 O/X가 즉시 스왑되고, <b>길게 누르면</b> 이 설정창이 열립니다.
         </div>
 
         <div class="sps-box">
@@ -739,7 +825,7 @@ export function setup(ctx) {
           </div>
           <span class="sps-lbl">대화 모델 프로필</span>
           <select class="sps-select" id="sps-off-profile"></select>
-          <span class="sps-lbl">Loom 프리셋 이름 (일부 글자만 적어도 일치)</span>
+          <span class="sps-lbl">Loom 프리셋 이름</span>
           <input class="sps-input" id="sps-off-preset" placeholder="예: 커스텀 프리셋" />
           <span class="sps-lbl">요약 전용 연결 프로필</span>
           <select class="sps-select" id="sps-off-sum"></select>
@@ -752,15 +838,29 @@ export function setup(ctx) {
           </div>
           <span class="sps-lbl">대화 모델 프로필</span>
           <select class="sps-select" id="sps-on-profile"></select>
-          <span class="sps-lbl">Loom 프리셋 이름 (일부 글자만 적어도 일치)</span>
+          <span class="sps-lbl">Loom 프리셋 이름</span>
           <input class="sps-input" id="sps-on-preset" placeholder="예: 유저 사칭" />
           <span class="sps-lbl">요약 전용 연결 프로필</span>
           <select class="sps-select" id="sps-on-sum"></select>
         </div>
 
         <button type="button" class="sps-apply-btn" id="sps-save-all" style="width:100%; padding:10px; font-size:13px;">
-          설정 저장하기
+          사칭 O/X 설정 저장하기
         </button>
+
+        <!-- 연결 모델 직접 변경 시 프리셋+요약 자동 연동 설정 -->
+        <div class="sps-box">
+          <span style="font-size:13px; font-weight:700; color:#e5e7eb;">🔗 연결 모델별 프리셋 + 요약 자동 연동</span>
+          <span style="font-size:11.5px; color:#9ca3af;">기본 메뉴에서 아래 대화 모델을 선택하면 프리셋·요약이 자동 전환됩니다.</span>
+          <span class="sps-lbl">대상 대화 모델</span>
+          <select class="sps-select" id="sps-map-target"></select>
+          <span class="sps-lbl">연동할 Loom 프리셋 이름</span>
+          <input class="sps-input" id="sps-map-preset" placeholder="예: 커스텀 프리셋" />
+          <span class="sps-lbl">연동할 요약 전용 연결 프로필</span>
+          <select class="sps-select" id="sps-map-sum"></select>
+          <button type="button" class="sps-mini-btn" id="sps-save-map" style="margin-top:2px;">+ 이 모델 연동 규칙 저장</button>
+          <div id="sps-map-list" style="display:flex; flex-direction:column; gap:5px; margin-top:4px;"></div>
+        </div>
 
         <div class="sps-box">
           <div style="display:flex; justify-content:space-between; align-items:center;">
@@ -808,11 +908,55 @@ export function setup(ctx) {
       await applyMode("on");
     });
 
+    const renderMapList = (profiles) => {
+      const box = overlay.querySelector("#sps-map-list");
+      const map = loadModelMap();
+      const entries = Object.entries(map);
+      if (entries.length === 0) {
+        box.innerHTML = `<span style="font-size:11px; color:#6b7280;">등록된 모델별 연동 규칙 없음</span>`;
+        return;
+      }
+      box.innerHTML = "";
+      entries.forEach(([profId, rule]) => {
+        const pName = profiles.find((p) => p.id === profId)?.name || profId.slice(0, 8);
+        const sName = profiles.find((p) => p.id === rule.summaryProfileId)?.name || "-";
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex; justify-content:space-between; align-items:center; background:#1a1822; padding:6px 9px; border-radius:8px; font-size:11.5px;";
+        row.innerHTML = `
+          <span><b>${pName}</b> → ${rule.presetName || "-"} / ${sName}</span>
+          <b style="cursor:pointer; color:#9ca3af; padding:0 4px;">✕</b>
+        `;
+        row.querySelector("b:last-child").addEventListener("click", () => {
+          const cur = loadModelMap();
+          delete cur[profId];
+          saveModelMap(cur);
+          renderMapList(profiles);
+        });
+        box.appendChild(row);
+      });
+    };
+
+    overlay.querySelector("#sps-save-map").addEventListener("click", async () => {
+      const targetId = overlay.querySelector("#sps-map-target").value;
+      const presetName = overlay.querySelector("#sps-map-preset").value.trim();
+      const summaryProfileId = overlay.querySelector("#sps-map-sum").value;
+      if (!targetId) {
+        showToast("대상 대화 모델을 먼저 선택해 주세요.");
+        return;
+      }
+      const map = loadModelMap();
+      map[targetId] = { presetName, summaryProfileId };
+      saveModelMap(map);
+      const profiles = (await ctx.connections?.list()) || [];
+      renderMapList(profiles);
+      showToast("🔗 모델별 연동 규칙이 저장되었습니다.");
+    });
+
     const renderChips = () => {
       const box = overlay.querySelector("#sps-char-chips");
       const chars = loadAutoChars();
       if (chars.length === 0) {
-        box.innerHTML = `<span style="font-size:11.5px; color:#6b7280;">등록된 캐릭터 없음 (상단 아이콘 터치로 수동 스왑 가능)</span>`;
+        box.innerHTML = `<span style="font-size:11.5px; color:#6b7280;">등록된 캐릭터 없음</span>`;
         return;
       }
       box.innerHTML = "";
@@ -860,9 +1004,12 @@ export function setup(ctx) {
       overlay.querySelector("#sps-off-sum").innerHTML = buildOptions(m.off.summaryProfileId, "-- 요약 전용 연결 선택 --");
       overlay.querySelector("#sps-on-profile").innerHTML = buildOptions(m.on.profileId, "-- 대화 모델 선택 --");
       overlay.querySelector("#sps-on-sum").innerHTML = buildOptions(m.on.summaryProfileId, "-- 요약 전용 연결 선택 --");
+      overlay.querySelector("#sps-map-target").innerHTML = buildOptions("", "-- 대상 대화 모델 선택 --");
+      overlay.querySelector("#sps-map-sum").innerHTML = buildOptions("", "-- 연동할 요약 모델 선택 --");
 
       overlay.querySelector("#sps-off-preset").value = m.off.presetName || "";
       overlay.querySelector("#sps-on-preset").value = m.on.presetName || "";
+      renderMapList(profiles);
       renderChips();
     };
   }
@@ -991,11 +1138,16 @@ export function setup(ctx) {
     timer = setTimeout(injectIntoTopHeader, 160);
   });
 
+  const pollInterval = setInterval(() => {
+    void checkExternalConnectionChange();
+  }, 900);
+
   injectIntoTopHeader();
   observer.observe(document.body, { childList: true, subtree: true });
 
   window.__spindlePresetSwitcherCleanup = () => {
     clearTimeout(timer);
+    clearInterval(pollInterval);
     observer.disconnect();
     document.getElementById("spindle-ps-btn")?.remove();
     document.getElementById("spindle-ps-overlay")?.remove();
