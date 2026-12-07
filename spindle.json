@@ -4,6 +4,8 @@
   "identifier": "spindle_preset_switcher",
   "author": "User",
   "description": "캐릭터별 프리셋 + 대화 모델 + 요약 모델 원클릭/자동 일괄 전환 확장",
-  "permissions": [],
+  "permissions": [
+    "generation"
+  ],
   "entry_frontend": "index.js"
 }
