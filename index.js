@@ -152,6 +152,22 @@ export function setup(ctx) {
     return invoked;
   }
 
+  function getBottomTextarea() {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const textareas = Array.from(document.querySelectorAll("textarea")).filter((el) => {
+      if (el.closest("#spindle-ghost-panel, #spindle-ghost-cfg-modal, #spindle-lumitalk-overlay, #spindle-ps-overlay")) {
+        return false;
+      }
+      if (el.offsetParent === null && window.getComputedStyle(el).position !== "fixed") return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 120 && r.height > 0 && r.top > vh * 0.4 && r.bottom <= vh + 10 && r.left >= -5 && r.right <= vw + 5;
+    });
+    if (textareas.length === 0) return null;
+    textareas.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+    return textareas[textareas.length - 1];
+  }
+
   async function getActiveCharacterInfo() {
     try {
       const active = await ctx.state?.get("chat.active");
@@ -184,7 +200,7 @@ export function setup(ctx) {
     if (isSettingsDrawerOpen()) return false;
 
     const topButtons = Array.from(document.querySelectorAll("button, [role='button']")).filter((btn) => {
-      if (btn.closest("#spindle-ps-btn, #spindle-ps-overlay")) return false;
+      if (btn.closest("#spindle-ps-btn, #spindle-lumitalk-btn, #spindle-ps-overlay")) return false;
       const r = btn.getBoundingClientRect();
       return r.width > 0 && r.top >= 0 && r.top <= 64 && r.left >= window.innerWidth * 0.84;
     });
@@ -279,7 +295,6 @@ export function setup(ctx) {
     return false;
   }
 
-  // 1) Loom 프리셋 전환
   async function switchLoomPreset(presetName) {
     if (!presetName || !presetName.trim()) return null;
     const tabOk = await clickSettingsTopTab("프리셋");
@@ -300,7 +315,6 @@ export function setup(ctx) {
     return false;
   }
 
-  // 2) 요약 전용 연결 프로필 전환
   async function switchSummaryProfile(profileName) {
     if (!profileName || !profileName.trim()) return null;
     const tabOk = await clickSettingsTopTab("요약");
@@ -445,41 +459,30 @@ export function setup(ctx) {
     style.id = "spindle-ps-style";
     style.textContent = `
       #spindle-ps-btn {
-        width: 30px;
-        height: 30px;
+        position: relative;
+        background: transparent;
+        border: 1px solid transparent;
         border-radius: 8px;
+        width: 32px;
+        height: 32px;
         padding: 0;
         margin-right: 4px;
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        position: relative;
+        vertical-align: middle;
         cursor: pointer;
         flex-shrink: 0;
-        background: transparent;
-        border: 1px solid transparent;
-        transition: all 0.16s ease;
         touch-action: manipulation;
+        transition: background 0.15s, border-color 0.15s, color 0.15s;
       }
-      #spindle-ps-btn.mode-off {
-        color: #9ca3af;
-      }
-      #spindle-ps-btn.mode-off:active {
+      #spindle-ps-btn:hover {
         background: rgba(255, 255, 255, 0.08);
       }
       #spindle-ps-btn.mode-on {
-        color: #c4b5fd;
+        color: #c4b5fd !important;
         background: rgba(139, 92, 246, 0.16);
         border-color: rgba(139, 92, 246, 0.35);
-      }
-      #spindle-ps-btn .sps-badge {
-        position: absolute;
-        bottom: 2px;
-        right: 2px;
-        font-size: 8px;
-        font-weight: 800;
-        line-height: 1;
-        letter-spacing: -0.3px;
       }
       #spindle-ps-overlay {
         position: fixed !important;
@@ -570,29 +573,36 @@ export function setup(ctx) {
     document.head.appendChild(style);
   }
 
+  // 카톡 버튼과 완전히 동일한 단일 <svg> 구조 (유저 아이콘 + X/O 선형 표시)
   function updateTopButtonUI() {
     const btn = document.getElementById("spindle-ps-btn");
     if (!btn) return;
     const isOn = getActiveMode() === "on";
     btn.className = isOn ? "mode-on" : "mode-off";
+    if (!isOn && btn.dataset.defaultColor) {
+      btn.style.color = btn.dataset.defaultColor;
+    }
 
     if (isOn) {
+      // 사칭 O: 유저 라인 아이콘 + 우측 하단 작은 O 원형 표시
       btn.innerHTML = `
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24"
+             fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
           <circle cx="9" cy="7" r="4"/>
-          <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
-          <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+          <circle cx="19" cy="17" r="3.2"/>
         </svg>
-        <span class="sps-badge">O</span>
       `;
     } else {
+      // 사칭 X: 유저 라인 아이콘 + 우측 하단 작은 X 표시
       btn.innerHTML = `
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/>
-          <circle cx="12" cy="7" r="4"/>
+        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24"
+             fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+          <circle cx="9" cy="7" r="4"/>
+          <line x1="17" y1="15" x2="21.5" y2="19.5"/>
+          <line x1="21.5" y1="15" x2="17" y2="19.5"/>
         </svg>
-        <span class="sps-badge">X</span>
       `;
     }
   }
@@ -769,53 +779,72 @@ export function setup(ctx) {
     }
   }
 
-  // 상단 우측 svg 아이콘을 기준으로 유령 아이콘 바로 왼쪽에 삽입
-  function injectHeaderButton() {
+  function injectIntoTopHeader() {
     injectStyles();
     void checkAutoCharacterSwitch();
 
-    const existing = document.getElementById("spindle-ps-btn");
-    if (existing && document.body.contains(existing)) return;
-    if (existing) existing.remove();
-
-    // 설정 서랍이 열려 있을 때는 대기
-    if (isSettingsDrawerOpen()) return;
-
-    const topSvgs = Array.from(document.querySelectorAll("svg")).filter((svg) => {
-      if (svg.closest("#spindle-ps-btn, #spindle-lumitalk-btn, #spindle-ps-overlay, textarea")) return false;
-      if (svg.closest("article, [data-message-id], [class*='message' i]")) return false;
-      const r = svg.getBoundingClientRect();
-      return (
-        r.width >= 12 &&
-        r.width <= 32 &&
-        r.height >= 12 &&
-        r.height <= 32 &&
-        r.top >= 2 &&
-        r.top <= 56 &&
-        r.left >= window.innerWidth * 0.42
-      );
-    });
-    if (topSvgs.length < 2) return;
-
-    topSvgs.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-    const firstSvg = topSvgs[0];
-    let iconBox = firstSvg;
-    while (iconBox.parentElement) {
-      const pr = iconBox.parentElement.getBoundingClientRect();
-      if (pr.width > 0 && pr.width <= 56 && pr.height > 0 && pr.height <= 56) {
-        iconBox = iconBox.parentElement;
-      } else {
-        break;
+    const existingBtn = document.getElementById("spindle-ps-btn");
+    if (existingBtn) {
+      const er = existingBtn.getBoundingClientRect();
+      const parentTxt = (existingBtn.parentElement?.innerText || "").trim();
+      const isInsideDrawerTabs = /배경화면|정규식|테마|확장/.test(parentTxt);
+      const isInsideMessage = Boolean(existingBtn.closest("article, [data-message-id], [class*='message' i]"));
+      if (!isInsideDrawerTabs && !isInsideMessage && er.width > 0 && er.top >= 0 && er.top <= 58) {
+        return;
       }
+      existingBtn.remove();
     }
 
-    const parent = iconBox.parentElement;
+    if (!getBottomTextarea()) return;
+
+    // 1순위: 카톡 버튼(#spindle-lumitalk-btn)이 이미 있다면 그 바로 왼쪽에 삽입
+    const talkBtn = document.getElementById("spindle-lumitalk-btn");
+    let anchorNode = null;
+    let iconColor = "#9ca3af";
+
+    if (talkBtn && talkBtn.parentElement) {
+      anchorNode = talkBtn;
+      iconColor = talkBtn.style.color || window.getComputedStyle(talkBtn).color || "#9ca3af";
+    } else {
+      const topSvgs = Array.from(document.querySelectorAll("svg")).filter((svg) => {
+        if (svg.closest("#spindle-ps-btn, #spindle-ps-overlay, textarea")) return false;
+        if (svg.closest("article, [data-message-id], [class*='message' i]")) return false;
+        const btnParent = svg.closest("button, [role='button'], a");
+        if (btnParent && (btnParent.innerText || "").trim().length > 0) return false;
+        const r = svg.getBoundingClientRect();
+        return r.width >= 12 && r.width <= 32 && r.height >= 12 && r.height <= 32 && r.top >= 2 && r.top <= 56 && r.left >= window.innerWidth * 0.42;
+      });
+      if (topSvgs.length < 2) return;
+
+      topSvgs.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+      const rightmostY = topSvgs[topSvgs.length - 1].getBoundingClientRect().top;
+      const sameRowSvgs = topSvgs.filter((svg) => Math.abs(svg.getBoundingClientRect().top - rightmostY) <= 14);
+      if (sameRowSvgs.length < 2) return;
+
+      const firstSvg = sameRowSvgs[0];
+      let iconBox = firstSvg;
+      while (iconBox.parentElement) {
+        const pr = iconBox.parentElement.getBoundingClientRect();
+        if (pr.width > 0 && pr.width <= 56 && pr.height > 0 && pr.height <= 56) {
+          iconBox = iconBox.parentElement;
+        } else {
+          break;
+        }
+      }
+      anchorNode = iconBox;
+      iconColor = window.getComputedStyle(firstSvg).color || "#9ca3af";
+    }
+
+    const parent = anchorNode?.parentElement;
     if (!parent || parent.getBoundingClientRect().height > 72) return;
+    if (/배경화면|정규식|테마|확장/.test(parent.innerText || "")) return;
 
     const btn = document.createElement("button");
     btn.id = "spindle-ps-btn";
     btn.type = "button";
     btn.title = "짧게 터치: 사칭 O/X 즉시 전환 | 길게 누르기: 설정";
+    btn.dataset.defaultColor = iconColor;
+    btn.style.color = iconColor;
 
     let pressTimer = null;
     let longPressed = false;
@@ -843,17 +872,17 @@ export function setup(ctx) {
       void applyMode(next);
     });
 
-    parent.insertBefore(btn, iconBox);
+    parent.insertBefore(btn, anchorNode);
     updateTopButtonUI();
   }
 
   let timer = null;
   const observer = new MutationObserver(() => {
     clearTimeout(timer);
-    timer = setTimeout(injectHeaderButton, 180);
+    timer = setTimeout(injectIntoTopHeader, 160);
   });
 
-  injectHeaderButton();
+  injectIntoTopHeader();
   observer.observe(document.body, { childList: true, subtree: true });
 
   window.__spindlePresetSwitcherCleanup = () => {
